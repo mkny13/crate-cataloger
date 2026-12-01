@@ -172,5 +172,68 @@ class CmdDupesResourceTests(unittest.TestCase):
                 os.chdir(orig_cwd)
 
 
+class AddLogResourceTests(unittest.TestCase):
+    def test_context_manager_closes_file_when_body_raises(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = os.getcwd()
+            os.chdir(tmpdir)
+            try:
+                with redirect_stdout(io.StringIO()):
+                    with self.assertRaises(KeyboardInterrupt):
+                        with crate.AddLog(1) as log:
+                            log.write(1, 2, "x")
+                            f = log._f
+                            raise KeyboardInterrupt
+                self.assertTrue(f.closed)
+            finally:
+                os.chdir(cwd)
+
+    def test_close_twice_prints_once(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = os.getcwd()
+            os.chdir(tmpdir)
+            try:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    log = crate.AddLog(1)
+                    log.write(1, 2, "x")
+                    log.close()
+                    log.close()
+                self.assertEqual(buf.getvalue().count("Log written"), 1)
+            finally:
+                os.chdir(cwd)
+
+    @mock.patch("crate.client")
+    def test_cmd_add_closes_log_when_add_raises(self, mock_client):
+        dc = mock.MagicMock()
+        dc.add.side_effect = [5, KeyboardInterrupt]
+        mock_client.return_value = dc
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = os.getcwd()
+            os.chdir(tmpdir)
+            try:
+                Path("r.csv").write_text("input,status,pick,c1\nA - B,ok,1,r1 · A - B\nC - D,ok,1,r2 · C - D\n",
+                                         encoding="utf-8")
+                args = mock.Mock(review="r.csv", folder=1, yes=True)
+                opened = []
+                real_open = open
+
+                def spy(*a, **kw):
+                    f = real_open(*a, **kw)
+                    opened.append(f)
+                    return f
+
+                with mock.patch("builtins.open", spy), redirect_stdout(io.StringIO()):
+                    with self.assertRaises(KeyboardInterrupt):
+                        crate.cmd_add(args)
+                logs = [f for f in opened if Path(f.name).name.startswith("added-")]
+                self.assertEqual(len(logs), 1)
+                self.assertTrue(logs[0].closed)
+                lines = Path(logs[0].name).read_text(encoding="utf-8").strip().splitlines()
+                self.assertEqual(len(lines), 2)  # header + one row
+            finally:
+                os.chdir(cwd)
+
+
 if __name__ == "__main__":
     unittest.main()

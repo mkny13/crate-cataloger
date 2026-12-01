@@ -36,6 +36,7 @@ import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 API = "https://api.discogs.com"
 UA = "CrateToDiscogs/1.0 +https://github.com/mkny13/crate-cataloger"
@@ -94,24 +95,32 @@ class Discogs:
                     body = resp.read()
                     return json.loads(body) if body else {}
             except urllib.error.HTTPError as e:
-                try:
-                    if e.code == 429:
-                        time.sleep(15 * (attempt + 1))
-                        continue
-                    if e.code == 404:
-                        return None
-                    detail = e.read()[:300].decode("utf-8", "replace")
-                    if e.code == 401:
-                        sys.exit("Discogs rejected the token (401). Run: python3 crate.py setup")
-                    raise RuntimeError(f"{method} {path} -> HTTP {e.code}: {detail}")
-                finally:
-                    e.close()
+                if self._retry_http_error(e, method, path, attempt):
+                    continue
+                return None
             except urllib.error.URLError as e:
                 if attempt < 2:
                     time.sleep(3)
                     continue
                 raise RuntimeError(f"Network error: {e.reason}")
         raise RuntimeError("Still rate-limited after several retries; try again in a minute.")
+
+    @staticmethod
+    def _retry_http_error(e, method, path, attempt):
+        """True = rate-limited, waited, retry; False = 404 (caller returns None); else raises.
+        Always closes the error response."""
+        try:
+            if e.code == 429:
+                time.sleep(15 * (attempt + 1))
+                return True
+            if e.code == 404:
+                return False
+            detail = e.read()[:300].decode("utf-8", "replace")
+            if e.code == 401:
+                sys.exit("Discogs rejected the token (401). Run: python3 crate.py setup")
+            raise RuntimeError(f"{method} {path} -> HTTP {e.code}: {detail}")
+        finally:
+            e.close()
 
     @staticmethod
     def _pace(headers):
@@ -198,6 +207,11 @@ def similarity(query, result_title):
     return difflib.SequenceMatcher(None, norm(query), norm(result_title)).ratio()
 
 
+def _cand(ref, title, year, score, sort, master_id, release_id, thumb):
+    return {"ref": ref, "title": title, "year": year or "", "score": score, "sort": sort,
+            "master_id": master_id, "release_id": release_id, "thumb": thumb or ""}
+
+
 def find_hinted(dc, base, hints):
     """Search releases matching the hints (label, catalog number, '180 gram', year...),
     then resolve each hit to its master. Returns [] if nothing matches."""
@@ -217,16 +231,11 @@ def find_hinted(dc, base, hints):
         score = similarity(base, r.get("title", ""))
         detail = " / ".join(x for x in [", ".join(r.get("label", [])[:1]), r.get("catno", ""),
                                         ", ".join(r.get("format", [])[:3])] if x)
-        cands.append({
-            "ref": ("m" + str(master)) if master else "r" + str(r["id"]),
-            "title": r.get("title", "?") + (f" [{detail}]" if detail else ""),
-            "year": r.get("year") or "",
-            "score": score,
-            "sort": score - 0.01 * rank,
-            "master_id": master,
-            "release_id": None if master else r["id"],
-            "thumb": r.get("thumb") or "",
-        })
+        cands.append(_cand(
+            ("m" + str(master)) if master else "r" + str(r["id"]),
+            r.get("title", "?") + (f" [{detail}]" if detail else ""),
+            r.get("year"), score, score - 0.01 * rank,
+            master, None if master else r["id"], r.get("thumb")))
     cands.sort(key=lambda c: c["sort"], reverse=True)
     return cands[:N_CANDIDATES]
 
@@ -278,7 +287,8 @@ def spell_fix(line):
         return None
 
 
-def _search(dc, line):
+def _first_hit(dc, line):
+    """Try master then release searches; return (kind, results) of the first non-empty one."""
     artist, title = split_line(line)
     attempts = []
     for kind in ("master", "release"):
@@ -290,6 +300,11 @@ def _search(dc, line):
         results = dc.search(kind, **params)
         if results:
             break
+    return kind, results
+
+
+def _search(dc, line):
+    kind, results = _first_hit(dc, line)
     if not results:
         return []
 
@@ -301,16 +316,11 @@ def _search(dc, line):
         tiebreak = -0.01 * rank
         if not is_master:
             tiebreak += min(r.get("community", {}).get("have", 0), 5000) / 1_000_000
-        cands.append({
-            "ref": ("m" if is_master else "r") + str(r["id"]),
-            "title": r.get("title", "?"),
-            "year": r.get("year") or "",
-            "score": score,
-            "sort": score + tiebreak,
-            "master_id": r["id"] if is_master else (r.get("master_id") or None),
-            "release_id": None if is_master else r["id"],
-            "thumb": r.get("thumb") or "",
-        })
+        cands.append(_cand(
+            ("m" if is_master else "r") + str(r["id"]),
+            r.get("title", "?"), r.get("year"), score, score + tiebreak,
+            r["id"] if is_master else (r.get("master_id") or None),
+            None if is_master else r["id"], r.get("thumb")))
     cands.sort(key=lambda c: c["sort"], reverse=True)
     # De-dupe releases that share a master (keeps the best-ranked one)
     return _dedupe(cands)[:N_CANDIDATES]
@@ -376,8 +386,15 @@ class AddLog:
 
     def close(self):
         if self._f:
-            self._f.close()
+            f, self._f = self._f, None
+            f.close()
             print(f"\nLog written to {self.path} (use it with 'undo' if needed)")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 
 # ---------------------------------------------------------------- commands
@@ -433,8 +450,7 @@ def cmd_quick(args):
     print(f"{len(coll[0])} releases in collection. Adding to folder {args.folder}.")
     print("Type 'Artist - Title'. At the prompt: Enter = #1, 2-4 = that one, "
           "s = skip, or paste a Discogs URL. Blank line or Ctrl-D to quit.\n")
-    log = AddLog(args.folder)
-    try:
+    with AddLog(args.folder) as log:
         while True:
             try:
                 line = input("record> ").strip()
@@ -463,8 +479,6 @@ def cmd_quick(args):
                 print(f"  added: {shown}\n")
             except (RuntimeError, ValueError) as e:
                 print(f"  error: {e}\n")
-    finally:
-        log.close()
 
 
 PAGE = """<!doctype html><html><head><meta charset=utf-8>
@@ -536,101 +550,122 @@ def host_ok(host, ip, port):
     return name in ("localhost", "127.0.0.1", ip) and (host or "").rsplit(":", 1)[-1] == str(port)
 
 
+class _Handler(BaseHTTPRequestHandler):
+    st = None  # set per run by _make_handler
+    def _send(self, code, body, ctype="application/json"):
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                         "img-src https://*.discogs.com; connect-src 'self'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _authed(self):
+        return host_ok(self.headers.get("Host"), self.st.ip, self.st.port) and hmac.compare_digest(
+            self.headers.get("X-Crate-Key", ""), self.st.key)
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path == "/":
+            if not host_ok(self.headers.get("Host"), self.st.ip, self.st.port):
+                return self._send(403, "{}")
+            return self._send(200, PAGE, "text/html")
+        if u.path == "/api/find":
+            if not self._authed():
+                return self._send(403, "{}")
+            qs = urllib.parse.parse_qs(u.query)
+            line = qs.get("q", [""])[0].strip()
+            thumbs = qs.get("thumbs") == ["1"]
+            try:
+                with self.st.lock:
+                    cands = find(self.st.dc, line)
+                out = [{"ref": c["ref"], "label": label(c), "owned": bool(owned(c, self.st.coll)),
+                        "thumb": c["thumb"] if thumbs else ""} for c in cands]
+            except RuntimeError as e:
+                out = {"error": str(e)}
+            return self._send(200, json.dumps(out))
+        self._send(404, "{}")
+
+    def do_POST(self):
+        if self.path not in ("/api/add", "/api/undo"):
+            return self._send(404, "{}")
+        if not self._authed():
+            return self._send(403, "{}")
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            if not 0 < n <= MAX_BODY:
+                return self._send(413, "{}")
+            body = json.loads(self.rfile.read(n))
+            if self.path == "/api/undo":
+                with self.st.lock:
+                    rid, master = self.st.added.pop(body["id"])
+                    self.st.dc.remove(rid, self.st.folder, body["id"])
+                    self.st.coll[0].discard(rid)
+                    self.st.coll[1].discard(master)
+                return self._send(200, json.dumps({"ok": True}))
+            with self.st.lock:
+                rid = resolve(self.st.dc, body["ref"])
+                inst = self.st.dc.add(rid, self.st.folder)
+                self.st.log.write(rid, inst, body.get("line", ""))
+                self.st.coll[0].add(rid)
+                master = None
+                if body["ref"][:1] == "m" and body["ref"][1:].isdigit():
+                    master = int(body["ref"][1:])
+                    self.st.coll[1].add(master)
+                self.st.added[inst] = (rid, master)
+            self._send(200, json.dumps({"ok": True, "id": inst}))
+        except (RuntimeError, ValueError, KeyError, TypeError) as e:
+            self._send(200, json.dumps({"error": str(e)}))
+
+    def log_message(self, *a):
+        pass
+
+
+def _make_handler(dc, coll, log, added, lock, key, ip, port, folder):
+    """Build the request-handler class for `serve`, bound to this run's state."""
+    st = SimpleNamespace(dc=dc, coll=coll, log=log, added=added, lock=lock, key=key,
+                         ip=ip, port=port, folder=folder)
+    return type("H", (_Handler,), {"st": st})
+
+
 def cmd_serve(args):
     dc = client()
     print(f"Discogs user: {dc.username}. Loading collection for duplicate checks...")
     coll = dc.collection_index()
-    log = AddLog(args.folder)
     added = {}  # instance_id -> (release_id, master_id), for the phone's Undo button
     lock = threading.Lock()  # one Discogs call sequence at a time keeps rate-limit pacing sane
     key = secrets.token_urlsafe(16)  # per-run secret; the URL fragment carries it, so it never hits logs
 
     ip = lan_ip()
-
-    class H(BaseHTTPRequestHandler):
-        def _send(self, code, body, ctype="application/json"):
-            data = body.encode() if isinstance(body, str) else body
-            self.send_response(code)
-            self.send_header("Content-Type", ctype + "; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy",
-                             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                             "img-src https://*.discogs.com; connect-src 'self'; frame-ancestors 'none'")
-            self.end_headers()
-            self.wfile.write(data)
-
-        def _authed(self):
-            return host_ok(self.headers.get("Host"), ip, args.port) and hmac.compare_digest(
-                self.headers.get("X-Crate-Key", ""), key)
-
-        def do_GET(self):
-            u = urllib.parse.urlparse(self.path)
-            if u.path == "/":
-                if not host_ok(self.headers.get("Host"), ip, args.port):
-                    return self._send(403, "{}")
-                return self._send(200, PAGE, "text/html")
-            if u.path == "/api/find":
-                if not self._authed():
-                    return self._send(403, "{}")
-                qs = urllib.parse.parse_qs(u.query)
-                line = qs.get("q", [""])[0].strip()
-                thumbs = qs.get("thumbs") == ["1"]
-                try:
-                    with lock:
-                        cands = find(dc, line)
-                    out = [{"ref": c["ref"], "label": label(c), "owned": bool(owned(c, coll)),
-                            "thumb": c["thumb"] if thumbs else ""} for c in cands]
-                except RuntimeError as e:
-                    out = {"error": str(e)}
-                return self._send(200, json.dumps(out))
-            self._send(404, "{}")
-
-        def do_POST(self):
-            if self.path not in ("/api/add", "/api/undo"):
-                return self._send(404, "{}")
-            if not self._authed():
-                return self._send(403, "{}")
-            try:
-                n = int(self.headers.get("Content-Length", 0))
-                if not 0 < n <= MAX_BODY:
-                    return self._send(413, "{}")
-                body = json.loads(self.rfile.read(n))
-                if self.path == "/api/undo":
-                    with lock:
-                        rid, master = added.pop(body["id"])
-                        dc.remove(rid, args.folder, body["id"])
-                        coll[0].discard(rid)
-                        coll[1].discard(master)
-                    return self._send(200, json.dumps({"ok": True}))
-                with lock:
-                    rid = resolve(dc, body["ref"])
-                    inst = dc.add(rid, args.folder)
-                    log.write(rid, inst, body.get("line", ""))
-                    coll[0].add(rid)
-                    master = None
-                    if body["ref"][:1] == "m" and body["ref"][1:].isdigit():
-                        master = int(body["ref"][1:])
-                        coll[1].add(master)
-                    added[inst] = (rid, master)
-                self._send(200, json.dumps({"ok": True, "id": inst}))
-            except (RuntimeError, ValueError, KeyError, TypeError) as e:
-                self._send(200, json.dumps({"error": str(e)}))
-
-        def log_message(self, *a):
+    with AddLog(args.folder) as log:
+        handler = _make_handler(dc, coll, log, added, lock, key, ip, args.port, args.folder)
+        print(f"Open on your phone (same Wi-Fi): http://{ip}:{args.port}/#k={key}   (Ctrl-C to stop)")
+        print("The link contains a one-time key; anyone without it is refused.")
+        try:
+            with ThreadingHTTPServer((args.host, args.port), handler) as srv:
+                srv.serve_forever()
+        except KeyboardInterrupt:
             pass
 
-    print(f"Open on your phone (same Wi-Fi): http://{ip}:{args.port}/#k={key}   (Ctrl-C to stop)")
-    print("The link contains a one-time key; anyone without it is refused.")
-    try:
-        with ThreadingHTTPServer((args.host, args.port), H) as srv:
-            srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        log.close()
+
+def _match_status(cands, coll, picked_masters, err):
+    """Decide one line's (status, pick); adds a confident pick's master to picked_masters."""
+    if not cands:
+        return "NOT FOUND" + (f" ({err[:60]})" if err else ""), ""
+    top = cands[0]
+    if owned(top, coll) or (top["master_id"] and top["master_id"] in picked_masters):
+        return "OWNED", ""
+    if is_confident(cands):
+        if top["master_id"]:
+            picked_masters.add(top["master_id"])
+        return "ok", "1"
+    return "CHECK", ""
 
 
 def cmd_match(args):
@@ -653,18 +688,7 @@ def cmd_match(args):
                 cands, err = [], str(e)
             else:
                 err = ""
-            if not cands:
-                status, pick = "NOT FOUND", ""
-                if err:
-                    status += f" ({err[:60]})"
-            elif owned(cands[0], coll) or (cands[0]["master_id"] and cands[0]["master_id"] in picked_masters):
-                status, pick = "OWNED", ""
-            elif is_confident(cands):
-                status, pick = "ok", "1"
-                if cands[0]["master_id"]:
-                    picked_masters.add(cands[0]["master_id"])
-            else:
-                status, pick = "CHECK", ""
+            status, pick = _match_status(cands, coll, picked_masters, err)
             counts[status.split(" (")[0]] += 1
             row = [csv_safe(line), status, pick] + [csv_safe(label(c)) for c in cands]
             w.writerow(row + [""] * (7 - len(row)))
@@ -675,12 +699,8 @@ def cmd_match(args):
     print(f"then run:  python3 crate.py add {out.name}")
 
 
-def cmd_add(args):
-    dc = client()
-    with open(args.review, newline="", encoding="utf-8") as f:
-        rows = [r for r in csv.DictReader(f) if (r.get("pick") or "").strip()]
-    if not rows:
-        sys.exit("Nothing has a pick - nothing to add.")
+def _plan_from_rows(rows):
+    """Review-CSV rows with a pick -> [(input, ref, shown)]; prints a skip for empty candidates."""
     plan = []
     for r in rows:
         p = r["pick"].strip()
@@ -692,13 +712,22 @@ def cmd_add(args):
             plan.append((r["input"], cell.split(" · ")[0], cell))
         else:
             plan.append((r["input"], p, p))
+    return plan
+
+
+def cmd_add(args):
+    dc = client()
+    with open(args.review, newline="", encoding="utf-8") as f:
+        rows = [r for r in csv.DictReader(f) if (r.get("pick") or "").strip()]
+    if not rows:
+        sys.exit("Nothing has a pick - nothing to add.")
+    plan = _plan_from_rows(rows)
     for inp, _, shown in plan:
         print(f"  {inp:40.40}  ->  {shown}")
     if not args.yes and input(f"\nAdd these {len(plan)} to folder {args.folder}? [y/N] ").strip().lower() != "y":
         sys.exit("Cancelled.")
-    log = AddLog(args.folder)
     ok = 0
-    try:
+    with AddLog(args.folder) as log:
         for inp, ref, _ in plan:
             try:
                 rid = resolve(dc, ref)
@@ -708,8 +737,6 @@ def cmd_add(args):
                 print(f"  added  {inp}")
             except (RuntimeError, ValueError) as e:
                 print(f"  FAILED {inp}: {e}")
-    finally:
-        log.close()
     print(f"{ok}/{len(plan)} added.")
 
 

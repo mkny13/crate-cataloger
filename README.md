@@ -78,3 +78,9 @@ Note: this sends the text you typed to Apple's public search API.
 
 Your token is stored in `~/.config/crate-to-discogs/token` (mode 600) or read from `DISCOGS_TOKEN`; it is only sent to
 `api.discogs.com`. The `added-*.csv` and `dupes-*.csv` files list your collection, so they are git-ignored. Don't commit them.
+
+## Vinyl only
+
+The collection is vinyl only. Masters resolve to the main release if it's vinyl, otherwise to the most-collected
+vinyl version. Adding a non-vinyl release by id/URL is refused. `python3 crate.py dupes` lists duplicate albums
+(same release twice, or different pressings of one master) and writes `dupes-<timestamp>.csv`.

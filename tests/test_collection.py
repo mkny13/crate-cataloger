@@ -82,5 +82,115 @@ class Dedupe(unittest.TestCase):
         self.assertLessEqual(len(cands), crate.N_CANDIDATES)
 
 
+class VinylOnly(unittest.TestCase):
+    def discogs(self, responder):
+        dc = crate.Discogs("token")
+        dc._user = "u"
+        calls = []
+
+        def call(method, path, params=None):
+            calls.append((method, path, params))
+            return responder(method, path, params)
+
+        dc.call = call
+        return dc, calls
+
+    def test_is_vinyl(self):
+        def responder(method, path, params):
+            if path == "/releases/10":
+                return {"formats": [{"name": "Vinyl"}], "master_id": 5}
+            if path == "/releases/11":
+                return {"formats": [{"name": "CD"}], "master_id": 5}
+            return None
+
+        dc, calls = self.discogs(responder)
+        self.assertEqual(dc.is_vinyl(10), (True, 5))
+        self.assertEqual(dc.is_vinyl(11), (False, 5))
+        with self.assertRaisesRegex(RuntimeError, "Release 12 not found"):
+            dc.is_vinyl(12)
+        with self.assertRaises(ValueError):
+            dc.is_vinyl("bad")
+        self.assertEqual(len(calls), 3)
+
+    def test_main_release_vinyl(self):
+        def responder(method, path, params):
+            if path == "/masters/50":
+                return {"main_release": 100}
+            if path == "/releases/100":
+                return {"formats": [{"name": "Vinyl"}], "master_id": 50}
+            raise AssertionError(f"unexpected call {method} {path}")
+
+        dc, calls = self.discogs(responder)
+        self.assertEqual(dc.main_release(50), 100)
+        self.assertEqual([c[1] for c in calls], ["/masters/50", "/releases/100"])
+
+    def test_main_release_non_vinyl_swaps_for_most_collected_vinyl(self):
+        def responder(method, path, params):
+            if path == "/masters/50":
+                return {"main_release": 100}
+            if path == "/releases/100":
+                return {"formats": [{"name": "CD"}], "master_id": 50}
+            if path == "/masters/50/versions":
+                self.assertEqual(params, {"format": "Vinyl", "per_page": 100})
+                return {
+                    "versions": [
+                        {"id": 201},
+                        {"id": 202, "stats": {"community": {"in_collection": 42}}},
+                        {"id": 203, "stats": {"community": {"in_collection": 7}}},
+                    ]
+                }
+            raise AssertionError(f"unexpected call {method} {path}")
+
+        dc, calls = self.discogs(responder)
+        self.assertEqual(dc.main_release(50), 202)
+        self.assertEqual(
+            [c[1] for c in calls],
+            ["/masters/50", "/releases/100", "/masters/50/versions"],
+        )
+
+    def test_main_release_no_vinyl_version_raises(self):
+        def responder(method, path, params):
+            if path == "/masters/50":
+                return {"main_release": 100}
+            if path == "/releases/100":
+                return {"formats": [{"name": "File"}], "master_id": 50}
+            if path == "/masters/50/versions":
+                return {"versions": []}
+            raise AssertionError(f"unexpected call {method} {path}")
+
+        dc, _ = self.discogs(responder)
+        with self.assertRaisesRegex(RuntimeError, "Master 50 has no vinyl release"):
+            dc.main_release(50)
+
+    def test_add_refuses_non_vinyl(self):
+        def responder(method, path, params):
+            if path == "/releases/100":
+                return {"formats": [{"name": "CD"}], "master_id": 50}
+            raise AssertionError(f"unexpected call {method} {path}")
+
+        dc, calls = self.discogs(responder)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"Release 100 isn't vinyl \(this collection is vinyl only\); pick a vinyl pressing or its master \(m<id>\)",
+        ):
+            dc.add(100, 1)
+        self.assertEqual(calls, [("GET", "/releases/100", None)])
+
+    def test_add_accepts_vinyl(self):
+        def responder(method, path, params):
+            if path == "/releases/100":
+                return {"formats": [{"name": "Vinyl"}], "master_id": 50}
+            if path == "/users/u/collection/folders/1/releases/100":
+                return {"instance_id": 999}
+            raise AssertionError(f"unexpected call {method} {path}")
+
+        dc, calls = self.discogs(responder)
+        self.assertEqual(dc.add(100, 1), 999)
+        self.assertEqual(
+            [c[:2] for c in calls],
+            [("GET", "/releases/100"), ("POST", "/users/u/collection/folders/1/releases/100")],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

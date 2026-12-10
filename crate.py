@@ -140,11 +140,33 @@ class Discogs:
         res = self.call("GET", "/database/search", {"type": kind, "per_page": 10, **params})
         return (res or {}).get("results", [])
 
+    def is_vinyl(self, release_id):
+        """Return (is_vinyl, master_id) for a release; raises if not found."""
+        release_id = _id(release_id, "release_id")
+        r = self.call("GET", f"/releases/{release_id}")
+        if not r:
+            raise RuntimeError(f"Release {release_id} not found")
+        return any(f.get("name") == "Vinyl" for f in r.get("formats", [])), r.get("master_id")
+
+    def vinyl_version(self, master_id):
+        """Most-collected vinyl release of a master."""
+        master_id = _id(master_id, "master_id")
+        res = self.call("GET", f"/masters/{master_id}/versions", {"format": "Vinyl", "per_page": 100})
+        vs = (res or {}).get("versions", [])
+        if not vs:
+            raise RuntimeError(f"Master {master_id} has no vinyl release")
+        return max(
+            vs,
+            key=lambda v: ((v.get("stats") or {}).get("community") or {}).get("in_collection", 0),
+        )["id"]
+
     def main_release(self, master_id):
+        """Main release of a master, swapped for a vinyl version if the main one isn't vinyl."""
+        master_id = _id(master_id, "master_id")
         m = self.call("GET", f"/masters/{master_id}")
         if not m or not m.get("main_release"):
             raise RuntimeError(f"Master {master_id} not found or has no main release")
-        return m["main_release"]
+        return m["main_release"] if self.is_vinyl(m["main_release"])[0] else self.vinyl_version(master_id)
 
     def _collection_releases(self):
         """Yield every collection instance from the user's All folder."""
@@ -176,6 +198,11 @@ class Discogs:
 
     def add(self, release_id, folder):
         release_id, folder = _id(release_id, "release_id"), _id(folder, "folder", minimum=1)
+        if not self.is_vinyl(release_id)[0]:
+            raise RuntimeError(
+                f"Release {release_id} isn't vinyl (this collection is vinyl only); "
+                "pick a vinyl pressing or its master (m<id>)"
+            )
         res = self.call("POST", f"/users/{self.username}/collection/folders/{folder}/releases/{release_id}")
         return (res or {}).get("instance_id")
 

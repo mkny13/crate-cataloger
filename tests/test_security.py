@@ -85,8 +85,18 @@ class IdValidation(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
     def test_add_accepts(self):
+        def call(method, path, params=None):
+            self.calls.append((method, path))
+            if method == "GET":
+                return {"formats": [{"name": "Vinyl"}]}
+            return {"instance_id": 456}
+
+        self.dc.call = call
         self.assertEqual(self.dc.add("123", "1"), 456)
-        self.assertEqual(self.calls, [("POST", "/users/u/collection/folders/1/releases/123")])
+        self.assertEqual(
+            self.calls,
+            [("GET", "/releases/123"), ("POST", "/users/u/collection/folders/1/releases/123")],
+        )
 
 
 class SetupPerms(unittest.TestCase):

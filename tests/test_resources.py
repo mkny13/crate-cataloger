@@ -24,7 +24,7 @@ class LanIpResourceTests(unittest.TestCase):
         ip = crate.lan_ip()
 
         self.assertEqual(ip, "127.0.0.1")
-        self.assertTrue(mock_sock.close.called or mock_sock.__exit__.called)
+        mock_sock.__exit__.assert_called_once()
 
     @mock.patch("socket.socket")
     def test_lan_ip_success_closes_socket(self, mock_socket_cls):
@@ -37,7 +37,7 @@ class LanIpResourceTests(unittest.TestCase):
         ip = crate.lan_ip()
 
         self.assertEqual(ip, "192.168.1.50")
-        self.assertTrue(mock_sock.close.called or mock_sock.__exit__.called)
+        mock_sock.__exit__.assert_called_once()
 
 
 class CmdServeResourceTests(unittest.TestCase):
@@ -66,7 +66,7 @@ class CmdServeResourceTests(unittest.TestCase):
             finally:
                 os.chdir(orig_cwd)
 
-        self.assertTrue(mock_server.server_close.called or mock_server.__exit__.called)
+        mock_server.__exit__.assert_called_once()
 
 
 class DiscogsCallResourceTests(unittest.TestCase):

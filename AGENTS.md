@@ -6,7 +6,7 @@ Before every push, run the same two commands as PR CI:
 
 ```sh
 python3 -m py_compile crate.py
-python3 -m unittest discover -s tests
+python3 -W error::ResourceWarning -m unittest discover -s tests
 ```
 
 ## Working with Mahler

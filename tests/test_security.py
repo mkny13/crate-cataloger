@@ -1,9 +1,11 @@
 import getpass
+import io
 import os
 import stat
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -106,7 +108,13 @@ class SetupPerms(unittest.TestCase):
             with mock.patch.object(crate, "TOKEN_FILE", tf), \
                     mock.patch.object(getpass, "getpass", return_value="faketoken"), \
                     mock.patch.object(crate.Discogs, "username", "someone"):
-                crate.cmd_setup(None)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    crate.cmd_setup(None)
+            out = buf.getvalue()
+            self.assertIn("Create a token at", out)
+            self.assertIn("authenticated as someone", out)
+            self.assertNotIn("faketoken", out)
             self.assertEqual(stat.S_IMODE(os.stat(tf).st_mode), 0o600)
             self.assertEqual(tf.read_text(), "faketoken")
 

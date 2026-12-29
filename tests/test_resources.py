@@ -2,6 +2,8 @@ import io
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 from contextlib import redirect_stdout
@@ -67,6 +69,70 @@ class CmdServeResourceTests(unittest.TestCase):
                 os.chdir(orig_cwd)
 
         mock_server.__exit__.assert_called_once()
+
+    @mock.patch("crate.lan_ip", return_value="127.0.0.1")
+    @mock.patch("crate.client")
+    @mock.patch("crate.ThreadingHTTPServer")
+    def test_cmd_serve_keyboard_interrupt_waits_for_inflight_lock_holder(
+        self, mock_server_cls, mock_client, _mock_lan_ip
+    ):
+        mock_dc = mock.MagicMock()
+        mock_dc.username = "testuser"
+        mock_dc.collection_index.return_value = (set(), set())
+        mock_client.return_value = mock_dc
+
+        captured = {}
+        worker_thread = None
+
+        def make_server(_addr, handler):
+            captured["st"] = handler.st
+            return mock_server
+
+        def serve_forever_interrupt():
+            nonlocal worker_thread
+            st = captured["st"]
+            st.log.write(1, 901, "rec1")
+            acquired = threading.Event()
+
+            def worker():
+                with st.lock:
+                    acquired.set()
+                    time.sleep(0.05)
+                    st.log.write(2, 902, "rec2")
+
+            worker_thread = threading.Thread(target=worker)
+            worker_thread.start()
+            self.assertTrue(acquired.wait(timeout=2))
+            raise KeyboardInterrupt
+
+        mock_server = mock.MagicMock()
+        mock_server.__enter__.return_value = mock_server
+        mock_server.__exit__.return_value = False
+        mock_server.serve_forever.side_effect = serve_forever_interrupt
+        mock_server_cls.side_effect = make_server
+
+        args = mock.Mock(host="127.0.0.1", port=8765, folder=1)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(tmpdir)
+                with redirect_stdout(io.StringIO()):
+                    crate.cmd_serve(args)
+                csv_files = list(Path(".").glob("added-*.csv"))
+                self.assertEqual(len(csv_files), 1)
+                lines = csv_files[0].read_text(encoding="utf-8").splitlines()
+                self.assertEqual(
+                    lines,
+                    [
+                        "release_id,instance_id,folder,input",
+                        "1,901,1,rec1",
+                        "2,902,1,rec2",
+                    ],
+                )
+            finally:
+                if worker_thread is not None:
+                    worker_thread.join(timeout=2)
+                os.chdir(orig_cwd)
 
 
 class DiscogsCallResourceTests(unittest.TestCase):
@@ -200,6 +266,29 @@ class AddLogResourceTests(unittest.TestCase):
                     log.close()
                     log.close()
                 self.assertEqual(buf.getvalue().count("Log written"), 1)
+            finally:
+                os.chdir(cwd)
+
+    def test_write_after_close_appends_without_second_header(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = os.getcwd()
+            os.chdir(tmpdir)
+            try:
+                with redirect_stdout(io.StringIO()):
+                    log = crate.AddLog(1)
+                    log.write(1, 901, "one")
+                    log.close()
+                    log.write(2, 902, "two")
+                    log.close()
+                lines = log.path.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(
+                    lines,
+                    [
+                        "release_id,instance_id,folder,input",
+                        "1,901,1,one",
+                        "2,902,1,two",
+                    ],
+                )
             finally:
                 os.chdir(cwd)
 

@@ -157,6 +157,51 @@ class ServeHandlerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(cands[0]["owned"])
 
+    def test_s4_undo_retry_after_failure(self):
+        base_responder = self._make_responder()
+        fail_delete = {"active": True}
+
+        def responder(method, path, params):
+            if method == "DELETE" and fail_delete["active"]:
+                raise RuntimeError("HTTP 502")
+            return base_responder(method, path, params)
+
+        ip, port, key, calls = self._start_server((set(), set()), responder)
+
+        status, added = self._request(ip, port, key, "POST", "/api/add", {"ref": "m10", "line": "Artist - Album"})
+        self.assertEqual(status, 200)
+        self.assertTrue(added["ok"])
+
+        status, first_undo = self._request(ip, port, key, "POST", "/api/undo", {"id": added["id"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(first_undo, {"error": "HTTP 502"})
+
+        status, cands = self._request(ip, port, key, "GET", "/api/find?q=Artist%20-%20Album")
+        self.assertEqual(status, 200)
+        self.assertTrue(cands[0]["owned"])
+
+        fail_delete["active"] = False
+        status, second_undo = self._request(ip, port, key, "POST", "/api/undo", {"id": added["id"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(second_undo, {"ok": True})
+
+        delete_calls = [c for c in calls if c[0] == "DELETE"]
+        self.assertEqual(len(delete_calls), 2)
+
+        status, cands = self._request(ip, port, key, "GET", "/api/find?q=Artist%20-%20Album")
+        self.assertEqual(status, 200)
+        self.assertFalse(cands[0]["owned"])
+
+    def test_s4_undo_unknown_id(self):
+        ip, port, key, calls = self._start_server((set(), set()), self._make_responder())
+
+        status, undone = self._request(ip, port, key, "POST", "/api/undo", {"id": 9999})
+        self.assertEqual(status, 200)
+        self.assertEqual(undone, {"error": "That record isn't in this run's list."})
+
+        delete_calls = [c for c in calls if c[0] == "DELETE"]
+        self.assertEqual(delete_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

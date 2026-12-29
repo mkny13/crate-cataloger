@@ -196,15 +196,20 @@ class Discogs:
         """Every collection instance (a release owned twice appears twice)."""
         return list(self._collection_releases())
 
-    def add(self, release_id, folder):
+    def _add_with_master(self, release_id, folder):
+        """Add a vinyl release to folder; return (instance_id, master_id)."""
         release_id, folder = _id(release_id, "release_id"), _id(folder, "folder", minimum=1)
-        if not self.is_vinyl(release_id)[0]:
+        vinyl, master_id = self.is_vinyl(release_id)
+        if not vinyl:
             raise RuntimeError(
                 f"Release {release_id} isn't vinyl (this collection is vinyl only); "
                 "pick a vinyl pressing or its master (m<id>)"
             )
         res = self.call("POST", f"/users/{self.username}/collection/folders/{folder}/releases/{release_id}")
-        return (res or {}).get("instance_id")
+        return (res or {}).get("instance_id"), master_id
+
+    def add(self, release_id, folder):
+        return self._add_with_master(release_id, folder)[0]
 
     def remove(self, release_id, folder, instance_id):
         release_id, instance_id = _id(release_id, "release_id"), _id(instance_id, "instance_id")
@@ -637,18 +642,17 @@ class _Handler(BaseHTTPRequestHandler):
                 with self.st.lock:
                     rid, master = self.st.added.pop(body["id"])
                     self.st.dc.remove(rid, self.st.folder, body["id"])
-                    self.st.coll[0].discard(rid)
-                    self.st.coll[1].discard(master)
+                    _dec_count(self.st.coll[0], rid)
+                    _dec_count(self.st.coll[1], master)
                 return self._send(200, json.dumps({"ok": True}))
             with self.st.lock:
                 rid = resolve(self.st.dc, body["ref"])
-                inst = self.st.dc.add(rid, self.st.folder)
+                inst, master_from_release = self.st.dc._add_with_master(rid, self.st.folder)
                 self.st.log.write(rid, inst, body.get("line", ""))
-                self.st.coll[0].add(rid)
-                master = None
-                if body["ref"][:1] == "m" and body["ref"][1:].isdigit():
-                    master = int(body["ref"][1:])
-                    self.st.coll[1].add(master)
+                master = master_from_release or _master_ref(body["ref"])
+                self.st.coll[0][rid] = self.st.coll[0].get(rid, 0) + 1
+                if master:
+                    self.st.coll[1][master] = self.st.coll[1].get(master, 0) + 1
                 self.st.added[inst] = (rid, master)
             self._send(200, json.dumps({"ok": True, "id": inst}))
         except (RuntimeError, ValueError, KeyError, TypeError) as e:
@@ -658,9 +662,32 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
 
+def _master_ref(ref):
+    """Extract master id from 'm<id>' or a Discogs /master/<id> URL, else None."""
+    ref = ref.strip()
+    m = re.search(r"/master/(\d+)", ref)
+    if m:
+        return int(m.group(1))
+    if ref.lower().startswith("m") and ref[1:].isdigit():
+        return int(ref[1:])
+    return None
+
+
+def _dec_count(counts, key):
+    """Decrement a count dict entry by 1, deleting the key when it reaches 0."""
+    if not key:
+        return
+    left = counts.get(key, 0) - 1
+    if left > 0:
+        counts[key] = left
+    else:
+        counts.pop(key, None)
+
+
 def _make_handler(dc, coll, log, added, lock, key, ip, port, folder):
     """Build the request-handler class for `serve`, bound to this run's state."""
-    st = SimpleNamespace(dc=dc, coll=coll, log=log, added=added, lock=lock, key=key,
+    counts = tuple(dict(x) if isinstance(x, dict) else dict.fromkeys(x, 1) for x in coll)
+    st = SimpleNamespace(dc=dc, coll=counts, log=log, added=added, lock=lock, key=key,
                          ip=ip, port=port, folder=folder)
     return type("H", (_Handler,), {"st": st})
 

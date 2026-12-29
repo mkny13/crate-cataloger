@@ -5,6 +5,8 @@ import subprocess
 import sys
 
 def main():
+    if os.environ.get("MAHLER_RUN_ID"):
+        return
     my_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")[:8]
     try:
         out = subprocess.check_output(["mahler", "status", "--project", "crate-cataloger", "--json"], text=True)

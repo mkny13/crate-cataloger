@@ -601,6 +601,15 @@ class _Handler(BaseHTTPRequestHandler):
         return host_ok(self.headers.get("Host"), self.st.ip, self.st.port) and hmac.compare_digest(
             self.headers.get("X-Crate-Key", ""), self.st.key)
 
+    def _error(self, err, action_path=None):
+        if isinstance(err, TimeoutError) and action_path == "/api/add":
+            msg = "Discogs timed out; the record may have been added. Search again to check."
+        else:
+            msg = str(err).strip() or type(err).__name__
+        path = action_path or self.path.split("?", 1)[0]
+        print(f"serve {path}: {' '.join(msg.splitlines())}")
+        return self._send(200, json.dumps({"error": msg}))
+
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         if u.path == "/":
@@ -618,8 +627,8 @@ class _Handler(BaseHTTPRequestHandler):
                     cands = find(self.st.dc, line)
                 out = [{"ref": c["ref"], "label": label(c), "owned": bool(owned(c, self.st.coll)),
                         "thumb": c["thumb"] if thumbs else ""} for c in cands]
-            except RuntimeError as e:
-                out = {"error": str(e)}
+            except (Exception, SystemExit) as e:
+                return self._error(e, "/api/find")
             return self._send(200, json.dumps(out))
         self._send(404, "{}")
 
@@ -651,8 +660,8 @@ class _Handler(BaseHTTPRequestHandler):
                     self.st.coll[1].add(master)
                 self.st.added[inst] = (rid, master)
             self._send(200, json.dumps({"ok": True, "id": inst}))
-        except (RuntimeError, ValueError, KeyError, TypeError) as e:
-            self._send(200, json.dumps({"error": str(e)}))
+        except (Exception, SystemExit) as e:
+            self._error(e, self.path)
 
     def log_message(self, *a):
         pass

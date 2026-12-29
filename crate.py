@@ -402,12 +402,16 @@ class AddLog:
             self.path = Path(f"added-{stamp}-{n}.csv")
         self.folder = folder
         self._f = None
+        self._wrote_header = False
 
     def write(self, release_id, instance_id, text):
         if self._f is None:
-            self._f = open(self.path, "w", newline="", encoding="utf-8")
+            mode = "a" if self._wrote_header else "w"
+            self._f = open(self.path, mode, newline="", encoding="utf-8")
             self._w = csv.writer(self._f)
-            self._w.writerow(["release_id", "instance_id", "folder", "input"])
+            if not self._wrote_header:
+                self._w.writerow(["release_id", "instance_id", "folder", "input"])
+                self._wrote_header = True
         self._w.writerow([release_id, instance_id, self.folder, csv_safe(text)])
         self._f.flush()
 
@@ -678,6 +682,8 @@ def cmd_serve(args):
             with ThreadingHTTPServer((args.host, args.port), handler) as srv:
                 srv.serve_forever()
         except KeyboardInterrupt:
+            pass
+        with lock:
             pass
 
 

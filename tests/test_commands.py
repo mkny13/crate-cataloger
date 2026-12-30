@@ -1,8 +1,11 @@
 import io
+import os
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -116,6 +119,46 @@ class DupeRow(unittest.TestCase):
     def test_url(self):
         it = item(42, "A", "X")
         self.assertEqual(crate._dupe_row(it, [it])[10], "https://www.discogs.com/release/42")
+
+
+class QuickAndDupesCommands(unittest.TestCase):
+    def test_ctrl_d_at_pick_prompt_exits_cleanly(self):
+        dc = mock.Mock()
+        dc.username = "u"
+        dc.collection_index.return_value = (set(), set())
+        cands = [cand("m1", "A - One", master_id=1)]
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     mock.patch.object(crate, "find", return_value=cands), \
+                     mock.patch("builtins.input", side_effect=["A - One", EOFError()]), \
+                     redirect_stdout(io.StringIO()):
+                    crate.cmd_quick(SimpleNamespace(folder=1))
+            finally:
+                os.chdir(old_cwd)
+        dc.add.assert_not_called()
+
+    def test_dupes_prints_copies_and_pressings_for_2_plus_1(self):
+        dc = mock.Mock()
+        dc.username = "u"
+        dc.collection_items.return_value = [
+            item(1, "A", "X", master_id=10, instance_id=101),
+            item(1, "A", "X", master_id=10, instance_id=102),
+            item(2, "A", "X", master_id=10, instance_id=103),
+        ]
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     redirect_stdout(buf):
+                    crate.cmd_dupes(SimpleNamespace())
+            finally:
+                os.chdir(old_cwd)
+        self.assertIn("3 copies, 2 pressings", buf.getvalue())
 
 
 if __name__ == "__main__":

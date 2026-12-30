@@ -1,6 +1,12 @@
+import csv
+import io
+import os
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -190,6 +196,75 @@ class VinylOnly(unittest.TestCase):
             [c[:2] for c in calls],
             [("GET", "/releases/100"), ("POST", "/users/u/collection/folders/1/releases/100")],
         )
+
+    def test_add_by_master_makes_three_requests(self):
+        def responder(method, path, params):
+            if path == "/masters/50":
+                return {"main_release": 100}
+            if path == "/releases/100":
+                return {"formats": [{"name": "Vinyl"}], "master_id": 50}
+            if path == "/users/u/collection/folders/1/releases/100":
+                return {"instance_id": 999}
+            raise AssertionError(f"unexpected call {method} {path}")
+
+        dc, calls = self.discogs(responder)
+        with tempfile.TemporaryDirectory() as tmp:
+            review = Path(tmp) / "list.review.csv"
+            with open(review, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["input", "status", "pick", "c1", "c2", "c3", "c4"])
+                w.writerow(["Artist - Album", "ok", "1", "m50 · Artist - Album", "", "", ""])
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     redirect_stdout(io.StringIO()):
+                    crate.cmd_add(SimpleNamespace(review=str(review), folder=1, yes=True))
+            finally:
+                os.chdir(old_cwd)
+        self.assertEqual(
+            [c[:2] for c in calls],
+            [
+                ("GET", "/masters/50"),
+                ("GET", "/releases/100"),
+                ("POST", "/users/u/collection/folders/1/releases/100"),
+            ],
+        )
+
+
+class DashSearch(unittest.TestCase):
+    def test_spell_fix_strips_spaced_long_dashes(self):
+        seen_urls = []
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return b'{"results": [{"artistName": "A", "collectionName": "B"}]}'
+
+        def fake_urlopen(url, timeout=8):
+            seen_urls.append(url)
+            return _Resp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            crate.spell_fix("A \u2013 B")
+            crate.spell_fix("A \u2014 B")
+
+        self.assertEqual(len(seen_urls), 2)
+        for url in seen_urls:
+            self.assertIn("term=A+B", url)
+
+    def test_first_hit_strips_spaced_long_dashes(self):
+        for dash in ("\u2013", "\u2014"):
+            dc = mock.Mock()
+            dc.search.return_value = []
+            crate._first_hit(dc, f"A {dash} B")
+            q_calls = [c.kwargs["q"] for c in dc.search.call_args_list if "q" in c.kwargs]
+            self.assertEqual(q_calls, ["A B", "A B"])
 
 
 if __name__ == "__main__":

@@ -329,12 +329,49 @@ def _dedupe(cands):
     return out
 
 
+def _url_title(r):
+    artists = [a["name"] for a in r.get("artists", []) if a.get("name")]
+    base = r.get("title", "?")
+    return f"{', '.join(artists)} - {base}" if artists else base
+
+
+def _find_url(dc, line):
+    """If line contains a Discogs master or release URL, look up that item directly."""
+    m = re.search(r"discogs\.com/(?:[^/]+/)?(master|release)/(\d+)", line.strip(), re.I)
+    if not m:
+        return None
+    is_master = m.group(1).lower() == "master"
+    num = int(m.group(2))
+    r = dc.call("GET", f"/{'masters' if is_master else 'releases'}/{num}")
+    if not r:
+        return []
+    prefix = "m" if is_master else "r"
+    master_id = num if is_master else (r.get("master_id") or None)
+    release_id = None if is_master else num
+    return [_cand(f"{prefix}{num}", _url_title(r), r.get("year"), 1.0, 1.0,
+                  master_id, release_id, r.get("thumb", ""))]
+
+
+def _spell_fix_cands(dc, base, cands):
+    fixed = spell_fix(base)
+    if not fixed or norm(fixed) == norm(base):
+        return cands
+    fcands = _search(dc, fixed)
+    for c in fcands:
+        c["fixed"] = fixed
+    return _dedupe(fcands + cands)
+
+
 def find(dc, line):
     """Return up to N_CANDIDATES candidates, best first.
     Each candidate: {"ref": "m123"|"r456", "title", "year", "score", "master_id", "release_id"}
     'Artist - Title | hint | hint' narrows by label / catalog no. / format / year."""
-    base, *hints = [p.strip() for p in line.split("|")]
-    hints = [h for h in hints if h]
+    by_url = _find_url(dc, line)
+    if by_url is not None:
+        return by_url
+    base, *rest = line.split("|")
+    base = base.strip()
+    hints = [h.strip() for h in rest if h.strip()]
     if hints:
         cands = find_hinted(dc, base, hints)
         if cands:
@@ -342,13 +379,7 @@ def find(dc, line):
     cands = _search(dc, base)
     if cands and cands[0]["score"] >= FIX_BELOW:
         return cands
-    fixed = spell_fix(base)
-    if fixed and norm(fixed) != norm(base):
-        fcands = _search(dc, fixed)
-        for c in fcands:
-            c["fixed"] = fixed
-        cands = _dedupe(fcands + cands)
-    return cands[:N_CANDIDATES]
+    return _spell_fix_cands(dc, base, cands)[:N_CANDIDATES]
 
 
 def spell_fix(line):
@@ -610,7 +641,7 @@ label.t{display:block;margin:0 0 8px;font-size:15px;color:#aaa}label.t input{wid
 <div id=c></div><div id=log></div>
 <script>
 const q=document.getElementById('q'),c=document.getElementById('c'),log=document.getElementById('log');
-let line='';
+let seq=0;
 const H={'X-Crate-Key':new URLSearchParams(location.hash.slice(1)).get('k')||''};
 const cov=document.getElementById('cov');
 try{cov.checked=localStorage.covers==='1'}catch(e){}
@@ -635,8 +666,9 @@ function note(t,id){const d=document.createElement('div'),s=document.createEleme
     d.appendChild(u)}
   log.prepend(d)}
 document.getElementById('f').onsubmit=async e=>{
-  e.preventDefault();line=q.value.trim();if(!line)return;c.textContent='Searching...';
-  const j=await api('/api/find?q='+encodeURIComponent(line)+(cov.checked?'&thumbs=1':''));
+  e.preventDefault();const qline=q.value.trim();if(!qline)return;const id=++seq;c.textContent='Searching...';
+  const j=await api('/api/find?q='+encodeURIComponent(qline)+(cov.checked?'&thumbs=1':''));
+  if(id!==seq)return;
   c.textContent='';
   if(j.error){c.textContent=j.error;return}
   if(!j.length)c.textContent='No match. Try different spelling or paste a Discogs URL.';
@@ -644,15 +676,15 @@ document.getElementById('f').onsubmit=async e=>{
     b.className='cand'+(x.owned?' own':'');
     if(x.thumb){const i=document.createElement('img');i.loading='lazy';i.src=x.thumb;b.appendChild(i)}
     const t=document.createElement('span');t.textContent=(x.owned?'⚠ ALREADY OWNED · ':'')+x.label;b.appendChild(t);
-    b.onclick=()=>{if(x.owned&&!confirm('You already own this. Add a second copy?'))return;add(x.ref,x.label)};c.appendChild(b)});
+    b.onclick=()=>{if(x.owned&&!confirm('You already own this. Add a second copy?'))return;add(x.ref,x.label,qline)};c.appendChild(b)});
   const s=document.createElement('button');s.className='skip';s.textContent='Skip';
   s.onclick=()=>{c.textContent='';q.value='';q.focus()};c.appendChild(s);
 };
-async function add(ref,shown){
-  c.textContent='Adding...';
-  const j=await api('/api/add',{method:'POST',body:JSON.stringify({line,ref})},true);
+async function add(ref,shown,searchLine){
+  const id=++seq;c.textContent='Adding...';q.value='';q.focus();
+  const j=await api('/api/add',{method:'POST',body:JSON.stringify({line:searchLine,ref})},true);
   note(j.error?('ERROR: '+j.error):('Added: '+shown),j.error?null:j.id);
-  c.textContent='';q.value='';q.focus();
+  if(id===seq)c.textContent='';
 }
 </script></body></html>"""
 
@@ -816,10 +848,15 @@ def cmd_serve(args):
     lock = threading.Lock()  # one Discogs call sequence at a time keeps rate-limit pacing sane
     key = secrets.token_urlsafe(16)  # per-run secret; the URL fragment carries it, so it never hits logs
 
-    ip = lan_ip()
+    if args.host == "0.0.0.0":
+        ip, prompt = lan_ip(), "Open on your phone (same Wi-Fi): "
+    elif args.host in ("127.0.0.1", "localhost"):
+        ip, prompt = args.host, "Open: "
+    else:
+        ip, prompt = args.host, "Open on your phone: "
     with AddLog(args.folder) as log:
         handler = _make_handler(dc, coll, log, added, lock, key, ip, args.port, args.folder)
-        print(f"Open on your phone (same Wi-Fi): http://{ip}:{args.port}/#k={key}   (Ctrl-C to stop)")
+        print(f"{prompt}http://{ip}:{args.port}/#k={key}   (Ctrl-C to stop)")
         print("The link contains a one-time key; anyone without it is refused.")
         try:
             with ThreadingHTTPServer((args.host, args.port), handler) as srv:

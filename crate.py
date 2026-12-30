@@ -776,7 +776,10 @@ def cmd_match(args):
     lines = [l for l in lines if l and not l.startswith("#")]
     print(f"Discogs user: {dc.username}. Loading collection for duplicate checks...")
     coll = dc.collection_index()
-    out = src.with_suffix(".review.csv")
+    out, n = src.with_suffix(".review.csv"), 1
+    while out.exists():
+        n += 1
+        out = src.with_name(f"{src.stem}-{n}.review.csv")
     counts = {"ok": 0, "CHECK": 0, "NOT FOUND": 0, "OWNED": 0}
     picked_masters = set()
     with open(out, "w", newline="", encoding="utf-8") as f:

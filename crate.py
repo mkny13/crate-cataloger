@@ -206,7 +206,10 @@ class Discogs:
                 "pick a vinyl pressing or its master (m<id>)"
             )
         res = self.call("POST", f"/users/{self.username}/collection/folders/{folder}/releases/{release_id}")
-        return (res or {}).get("instance_id"), master_id
+        instance_id = (res or {}).get("instance_id")
+        if not instance_id:
+            raise RuntimeError(f"Could not add release {release_id} to folder {folder} (not found or no instance id)")
+        return instance_id, master_id
 
     def add(self, release_id, folder):
         return self._add_with_master(release_id, folder)[0]
@@ -214,8 +217,10 @@ class Discogs:
     def remove(self, release_id, folder, instance_id):
         release_id, instance_id = _id(release_id, "release_id"), _id(instance_id, "instance_id")
         folder = _id(folder, "folder", minimum=0)
-        self.call("DELETE", f"/users/{self.username}/collection/folders/{folder}"
-                            f"/releases/{release_id}/instances/{instance_id}")
+        res = self.call("DELETE", f"/users/{self.username}/collection/folders/{folder}"
+                                  f"/releases/{release_id}/instances/{instance_id}")
+        if res is None:
+            raise RuntimeError(f"Copy {instance_id} of release {release_id} wasn't found in folder {folder}")
 
 
 # ---------------------------------------------------------------- matching

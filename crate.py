@@ -640,8 +640,12 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n))
             if self.path == "/api/undo":
                 with self.st.lock:
-                    rid, master = self.st.added.pop(body["id"])
+                    entry = self.st.added.get(body["id"])
+                    if entry is None:
+                        raise ValueError("That record isn't in this run's list.")
+                    rid, master = entry
                     self.st.dc.remove(rid, self.st.folder, body["id"])
+                    del self.st.added[body["id"]]
                     _dec_count(self.st.coll[0], rid)
                     _dec_count(self.st.coll[1], master)
                 return self._send(200, json.dumps({"ok": True}))

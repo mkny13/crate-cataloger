@@ -1,12 +1,41 @@
 #!/usr/bin/env python3
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 
 ALLOWED_YIELD_GIT_SUBCOMMANDS = frozenset({"add", "commit", "push", "status"})
+SHELL_OPERATOR_CHARS = frozenset(";|&<>()\n\r")
 BLOCKED_SHELL_TOKENS = frozenset({";", "|", "||", "&", "<", ">", ">>", "<<", "(", ")", "\n", "\r"})
+
+_HEREDOC_COMMIT_MSG_RE = re.compile(
+    r'(?P<lead>^|[ \t=])(?P<quote>"?)\$\(\s*cat[ \t]+<<'
+    r"(?:"
+    r"'(?P<delim1>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\r?\n(?:.*?\r?\n)?(?P=delim1)"
+    r"|"
+    r"-'(?P<delim2>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\r?\n(?:.*?\r?\n)?\t*(?P=delim2)"
+    r")"
+    r'[ \t]*\r?\n[ \t]*\)(?P=quote)(?=$|[ \t\r\n])',
+    re.DOTALL,
+)
+
+
+def _extract_commit_heredocs(command: str) -> tuple[str, set[str]]:
+    """Replace single-quoted heredoc substitutions with unique placeholder tokens."""
+    heredoc_tokens: set[str] = set()
+    prefix = "__MAHLER_HEREDOC_"
+    while prefix in command:
+        prefix += "_"
+
+    def _replace(match: re.Match[str]) -> str:
+        token = f"{prefix}{len(heredoc_tokens)}__"
+        heredoc_tokens.add(token)
+        return f"{match.group('lead')}{token}"
+
+    normalized = _HEREDOC_COMMIT_MSG_RE.sub(_replace, command)
+    return normalized, heredoc_tokens
 
 
 def _is_yield_allowed_command(tool_name: str, command: str) -> bool:
@@ -16,8 +45,10 @@ def _is_yield_allowed_command(tool_name: str, command: str) -> bool:
     if not command or not command.strip():
         return False
 
+    normalized_command, heredoc_tokens = _extract_commit_heredocs(command)
+
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer = shlex.shlex(normalized_command, posix=True, punctuation_chars=True)
         lexer.whitespace = " \t"
         tokens = list(lexer)
     except ValueError:
@@ -28,28 +59,48 @@ def _is_yield_allowed_command(tool_name: str, command: str) -> bool:
 
     segments: list[list[str]] = []
     current: list[str] = []
-    for tok in tokens:
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
         if tok == "&&":
             if not current:
                 return False
             segments.append(current)
             current = []
-        elif tok in BLOCKED_SHELL_TOKENS or tok[0] in ";|&<>()\n\r":
+            i += 1
+        elif (
+            tok == "2"
+            and i + 2 < len(tokens)
+            and tokens[i + 1] == ">&"
+            and tokens[i + 2] == "1"
+            and len(current) >= 2
+            and current[0] == "git"
+        ):
+            i += 3
+        elif tok in BLOCKED_SHELL_TOKENS or (tok and all(ch in SHELL_OPERATOR_CHARS for ch in tok)):
             return False
         else:
             current.append(tok)
+            i += 1
 
     if not current:
         return False
     segments.append(current)
 
+    git_segment_count = 0
     for seg in segments:
-        if len(seg) < 2 or seg[0] != "git" or seg[1] not in ALLOWED_YIELD_GIT_SUBCOMMANDS:
-            return False
         if any("$(" in tok or "`" in tok for tok in seg):
             return False
+        if len(seg) == 2 and seg[0] == "cd" and seg[1] not in heredoc_tokens:
+            continue
+        if len(seg) >= 2 and seg[0] == "git" and seg[1] in ALLOWED_YIELD_GIT_SUBCOMMANDS:
+            if seg[1] != "commit" and any(tok in heredoc_tokens for tok in seg):
+                return False
+            git_segment_count += 1
+            continue
+        return False
 
-    return True
+    return git_segment_count >= 1
 
 
 def main():

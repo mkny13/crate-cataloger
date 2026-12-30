@@ -132,6 +132,66 @@ class TestPreToolUseHook(unittest.TestCase):
         self.assertEqual(res.stdout, "")
         self.assertIn("yield delivered", res.stderr)
 
+    def test_yield_allows_safe_git_forms_and_blocks_unsafe_variants(self):
+        """During a yield, 2>&1, single-quoted heredoc commits, cd && git, and quoted parens are allowed; unsafe variants are blocked."""
+        import json
+
+        runs_dir = self.test_dir / "runs"
+        run_id = "run-yield-forms"
+        yield_file = runs_dir / run_id / "yield"
+        yield_file.parent.mkdir(parents=True, exist_ok=True)
+        yield_file.write_text("stop requested")
+
+        env = {
+            "MAHLER_RUN_ID": run_id,
+            "MAHLER_RUNS_DIR": str(runs_dir),
+        }
+
+        allowed_commands = (
+            "git push -u origin HEAD 2>&1",
+            "git status 2>&1 && git push -u origin HEAD 2>&1",
+            "git commit -m \"$(cat <<'EOF'\nfeat: add feature\n\nWith \"quotes\" and (parens).\nEOF\n)\"",
+            "git commit -m \"$(cat <<-'EOM'\n\tindented body\n\tEOM\n)\"",
+            'cd /tmp/wt && git commit -m "msg"',
+            'cd /tmp/wt && git add -A && git commit -m "msg" && git push -u origin HEAD 2>&1',
+            'git commit -m "(x) y"',
+            'git commit -m ""',
+        )
+        for cmd in allowed_commands:
+            payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}})
+            res = self.run_hook(env, stdin_data=payload)
+            self.assertEqual(res.returncode, 0, f"Expected {cmd!r} to be allowed, stderr={res.stderr!r}")
+
+        blocked_commands = (
+            "git push > out.txt",
+            "git push 2> err.txt",
+            "git status >> out.txt",
+            "git status < in.txt",
+            "git push 2>&2",
+            "git push >&1",
+            'git commit -m "$(id)"',
+            'git commit -m "$(rm -rf /)"',
+            'git commit -m "`id`"',
+            'git commit -m "$(cat <<EOF\n$(id)\nEOF\n)"',
+            "git commit -m \"$(cat <<'EOF'\nhi\nEOF\n; id)\"",
+            "git push \"$(cat <<'EOF'\nhi\nEOF\n)\"",
+            "cd /tmp/wt",
+            "cd /tmp/wt && ls",
+            "cd /tmp/wt /extra && git status",
+            'cd "$(pwd)" && git status',
+            "cd `pwd` && git status",
+            "git status (foo)",
+            "git status ; ls",
+            "git status | cat",
+            "git status\nls",
+        )
+        for cmd in blocked_commands:
+            payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}})
+            res = self.run_hook(env, stdin_data=payload)
+            self.assertEqual(res.returncode, 2, f"Expected {cmd!r} to be blocked")
+            self.assertEqual(res.stdout, "")
+            self.assertIn("yield delivered", res.stderr)
+
     def test_lease_check_good_lease_exits_zero(self):
         """Good lease on gh pr create/merge exits 0 using real tool_input.command payload."""
         import json

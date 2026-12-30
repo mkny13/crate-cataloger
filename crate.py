@@ -255,32 +255,47 @@ def _cand(ref, title, year, score, sort, master_id, release_id, thumb):
             "master_id": master_id, "release_id": release_id, "thumb": thumb or ""}
 
 
+def _release_detail(r):
+    parts = [", ".join(r.get("label", [])[:1]), r.get("catno", ""), ", ".join(r.get("format", [])[:3])]
+    return " / ".join(x for x in parts if x)
+
+
+def _release_cand(line, r, rank, *, with_detail=False, with_have=False):
+    """Build a candidate from a Discogs release hit, or None if non-vinyl without a master."""
+    master = r.get("master_id") or None
+    fmt = r.get("format")
+    if not master and fmt and "Vinyl" not in fmt:
+        return None
+    score = similarity(line, r.get("title", ""))
+    tiebreak = -0.01 * rank
+    if with_have:
+        tiebreak += min(r.get("community", {}).get("have", 0), 5000) / 1_000_000
+    title = r.get("title", "?")
+    if with_detail:
+        detail = _release_detail(r)
+        if detail:
+            title += f" [{detail}]"
+    ref = ("m" + str(master)) if master else "r" + str(r["id"])
+    return _cand(ref, title, r.get("year"), score, score + tiebreak,
+                 master, None if master else r["id"], r.get("thumb"))
+
+
 def find_hinted(dc, base, hints):
     """Search releases matching the hints (label, catalog number, '180 gram', year...),
     then resolve each hit to its master. Returns [] if nothing matches."""
     artist, title = split_line(base)
-    params = {"q": " ".join(hints)}
+    params = {"q": " ".join(hints), "format": "Vinyl"}
     if artist:
         params.update(artist=artist, release_title=title)
     else:
         params["q"] = base + " " + params["q"]
-    cands, seen = [], set()
+    cands = []
     for rank, r in enumerate(dc.search("release", **params)):
-        master = r.get("master_id") or None
-        key = master or r["id"]
-        if key in seen:
-            continue
-        seen.add(key)
-        score = similarity(base, r.get("title", ""))
-        detail = " / ".join(x for x in [", ".join(r.get("label", [])[:1]), r.get("catno", ""),
-                                        ", ".join(r.get("format", [])[:3])] if x)
-        cands.append(_cand(
-            ("m" + str(master)) if master else "r" + str(r["id"]),
-            r.get("title", "?") + (f" [{detail}]" if detail else ""),
-            r.get("year"), score, score - 0.01 * rank,
-            master, None if master else r["id"], r.get("thumb")))
+        c = _release_cand(base, r, rank, with_detail=True)
+        if c is not None:
+            cands.append(c)
     cands.sort(key=lambda c: c["sort"], reverse=True)
-    return cands[:N_CANDIDATES]
+    return _dedupe(cands)[:N_CANDIDATES]
 
 
 def _dedupe(cands):
@@ -330,43 +345,49 @@ def spell_fix(line):
         return None
 
 
-def _first_hit(dc, line):
-    """Try master then release searches; return (kind, results) of the first non-empty one."""
-    artist, title = split_line(line)
-    attempts = []
-    for kind in ("master", "release"):
-        if artist:
-            attempts.append((kind, {"artist": artist, "release_title": title}))
-        attempts.append((kind, {"q": _strip_dash(line)}))
+def _score_results(kind, line, results):
+    cands = []
+    for rank, r in enumerate(results):
+        if kind == "master":
+            score = similarity(line, r.get("title", ""))
+            c = _cand("m" + str(r["id"]), r.get("title", "?"), r.get("year"),
+                      score, score - 0.01 * rank, r["id"], None, r.get("thumb"))
+        else:
+            c = _release_cand(line, r, rank, with_have=True)
+        if c is not None:
+            cands.append(c)
+    cands.sort(key=lambda c: c["sort"], reverse=True)
+    return _dedupe(cands)[:N_CANDIDATES]
 
+
+def _first_hit(dc, line):
+    """Try structured artist+title searches then free-text ones; stop on a strong match."""
+    artist, title = split_line(line)
+    q = _strip_dash(line)
+    attempts = []
+    if artist:
+        attempts.append(("master", {"artist": artist, "release_title": title}))
+        attempts.append(("release", {"artist": artist, "release_title": title, "format": "Vinyl"}))
+    attempts.append(("master", {"q": q}))
+    attempts.append(("release", {"q": q, "format": "Vinyl"}))
+
+    best = []
     for kind, params in attempts:
         results = dc.search(kind, **params)
-        if results:
-            break
-    return kind, results
+        if not results:
+            continue
+        cands = _score_results(kind, line, results)
+        if not cands:
+            continue
+        if cands[0]["score"] >= FIX_BELOW:
+            return cands
+        if not best or cands[0]["score"] > best[0]["score"]:
+            best = cands
+    return best
 
 
 def _search(dc, line):
-    kind, results = _first_hit(dc, line)
-    if not results:
-        return []
-
-    cands = []
-    for rank, r in enumerate(results):
-        is_master = kind == "master"
-        score = similarity(line, r.get("title", ""))
-        # Small tiebreaks: Discogs' own relevance order, and (for releases) popularity
-        tiebreak = -0.01 * rank
-        if not is_master:
-            tiebreak += min(r.get("community", {}).get("have", 0), 5000) / 1_000_000
-        cands.append(_cand(
-            ("m" if is_master else "r") + str(r["id"]),
-            r.get("title", "?"), r.get("year"), score, score + tiebreak,
-            r["id"] if is_master else (r.get("master_id") or None),
-            None if is_master else r["id"], r.get("thumb")))
-    cands.sort(key=lambda c: c["sort"], reverse=True)
-    # De-dupe releases that share a master (keeps the best-ranked one)
-    return _dedupe(cands)[:N_CANDIDATES]
+    return _first_hit(dc, line)
 
 
 def is_confident(cands):

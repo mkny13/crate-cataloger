@@ -415,7 +415,7 @@ class TypoCorrectedMatchAndAdd(unittest.TestCase):
         dc = mock.Mock()
         dc.search.side_effect = search
         with mock.patch.object(crate, "spell_fix", return_value="Chuck Mangione - Feels So Good"):
-            cands = crate.find(dc, "magione - feels so good")
+            cands = crate.find(dc, "chuck magione - feels so good")
 
         self.assertEqual([c["ref"] for c in cands], ["m10", "m11"])
         self.assertTrue(crate.is_confident(cands))
@@ -461,7 +461,7 @@ class TypoCorrectedMatchAndAdd(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             lst = Path(tmp) / "want.txt"
-            lst.write_text("magione - feels so good\n", encoding="utf-8")
+            lst.write_text("chuck magione - feels so good\n", encoding="utf-8")
             old_cwd = os.getcwd()
             os.chdir(tmp)
             try:
@@ -487,6 +487,80 @@ class TypoCorrectedMatchAndAdd(unittest.TestCase):
                 ("POST", "/users/u/collection/folders/1/releases/100"),
             ],
         )
+
+
+class MatchConfidenceAndScripts(unittest.TestCase):
+    C6_PAIRS = [
+        ("Кино - Группа крови", "Аквариум - Радио Африка"),
+        ("坂本龍一 - 音楽図鑑", "山下達郎 - 僕の中の少年"),
+        ("King Gizzard And The Lizard Wizard - K.G.", "King Gizzard And The Lizard Wizard - L.W."),
+        ("Creedence Clearwater Revival - Pendulum", "Creedence Clearwater Revival - Green River"),
+        ("Queen - Greatest Hits", "Queen - Greatest Hits II"),
+    ]
+
+    def test_norm_preserves_non_latin_and_strips_accents(self):
+        self.assertEqual(crate.norm("Кино - Группа крови"), "кино группа крови")
+        self.assertEqual(crate.norm("坂本龍一 - 音楽図鑑"), "坂本龍一 音楽図鑑")
+        self.assertEqual(crate.norm("Café del Mar (2)"), "cafe del mar")
+
+    def test_similarity_empty_side_scores_zero(self):
+        self.assertEqual(crate.similarity("", ""), 0.0)
+        self.assertEqual(crate.similarity("Artist - Title", ""), 0.0)
+        self.assertEqual(crate.similarity("", "Artist - Title"), 0.0)
+        self.assertEqual(crate.similarity("...", "???"), 0.0)
+
+    def test_c6_wrong_pairs_are_not_confident(self):
+        for typed, discogs_title in self.C6_PAIRS:
+            with self.subTest(typed=typed, discogs_title=discogs_title):
+                dc = mock.Mock()
+                dc.search.return_value = [{"id": 1, "title": discogs_title}]
+                cands = crate._search(dc, typed)
+                self.assertEqual(len(cands), 1)
+                self.assertFalse(crate.is_confident(cands))
+                self.assertEqual(
+                    crate._match_status(cands, (set(), set()), set(), ""),
+                    ("CHECK", ""),
+                )
+
+    def test_c6_self_matches_are_confident(self):
+        for typed, _ in self.C6_PAIRS:
+            with self.subTest(typed=typed):
+                dc = mock.Mock()
+                dc.search.return_value = [{"id": 1, "title": typed}]
+                cands = crate._search(dc, typed)
+                self.assertEqual(len(cands), 1)
+                self.assertTrue(crate.is_confident(cands))
+                self.assertEqual(
+                    crate._match_status(cands, (set(), set()), set(), ""),
+                    ("ok", "1"),
+                )
+
+    def test_numbers_and_roman_numerals_must_match_in_title(self):
+        for typed, discogs_title in [
+            ("Led Zeppelin - Led Zeppelin II", "Led Zeppelin - Led Zeppelin III"),
+            ("Artist - Part 2", "Artist - Part 3"),
+            ("Artist - Greatest Hits", "Artist - Greatest Hits 2"),
+        ]:
+            with self.subTest(typed=typed, discogs_title=discogs_title):
+                dc = mock.Mock()
+                dc.search.return_value = [{"id": 1, "title": discogs_title}]
+                cands = crate._search(dc, typed)
+                self.assertFalse(crate.is_confident(cands))
+
+        for typed in ("Artist - Part II", "Artist - 1989"):
+            with self.subTest(typed=typed):
+                dc = mock.Mock()
+                dc.search.return_value = [{"id": 1, "title": typed}]
+                cands = crate._search(dc, typed)
+                self.assertTrue(crate.is_confident(cands))
+
+    def test_find_hinted_detail_numbers_do_not_break_confidence(self):
+        dc = mock.Mock()
+        dc.search.return_value = [
+            {"id": 10, "title": "Artist - Album", "label": ["XL"], "catno": "XL123", "format": ["Vinyl", "LP"]}
+        ]
+        cands = crate.find_hinted(dc, "Artist - Album", ["XL123"])
+        self.assertTrue(crate.is_confident(cands))
 
 
 if __name__ == "__main__":

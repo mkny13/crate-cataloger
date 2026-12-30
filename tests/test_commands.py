@@ -161,5 +161,55 @@ class QuickAndDupesCommands(unittest.TestCase):
         self.assertIn("3 copies, 2 pressings", buf.getvalue())
 
 
+class CmdMatchTests(unittest.TestCase):
+    def test_second_match_preserves_existing_review_and_numbers_new(self):
+        dc = mock.Mock()
+        dc.username = "u"
+        dc.collection_index.return_value = (set(), set())
+        cands = [
+            {**cand("m1", "Weezer - Weezer", master_id=1), "score": 0.5},
+            {**cand("m2", "Weezer - Pinkerton", master_id=2), "score": 0.4},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "LIST.txt"
+            src.write_text("Weezer - Weezer\n", encoding="utf-8")
+
+            with mock.patch.object(crate, "client", return_value=dc), \
+                 mock.patch.object(crate, "find", return_value=cands):
+                buf1 = io.StringIO()
+                with redirect_stdout(buf1):
+                    crate.cmd_match(SimpleNamespace(list=str(src)))
+
+                first_out = tmp_path / "LIST.review.csv"
+                self.assertTrue(first_out.exists())
+                # Simulate manual pick filled in by hand.
+                first_out.write_text(
+                    first_out.read_text(encoding="utf-8").replace(",CHECK,,", ",CHECK,2,"),
+                    encoding="utf-8",
+                )
+                first_bytes = first_out.read_bytes()
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    crate.cmd_match(SimpleNamespace(list=str(src)))
+
+                second_out = tmp_path / "LIST-2.review.csv"
+                self.assertEqual(first_out.read_bytes(), first_bytes)
+                self.assertTrue(second_out.exists())
+                self.assertTrue(second_out.name.endswith(".review.csv"))
+                self.assertIn(f"Wrote {second_out}", buf2.getvalue())
+                self.assertIn("python3 crate.py add LIST-2.review.csv", buf2.getvalue())
+
+                buf3 = io.StringIO()
+                with redirect_stdout(buf3):
+                    crate.cmd_match(SimpleNamespace(list=str(src)))
+
+                third_out = tmp_path / "LIST-3.review.csv"
+                self.assertEqual(first_out.read_bytes(), first_bytes)
+                self.assertTrue(third_out.exists())
+                self.assertIn(f"Wrote {third_out}", buf3.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

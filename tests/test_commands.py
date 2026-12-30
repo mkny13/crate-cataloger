@@ -1,9 +1,12 @@
+import csv
 import io
 import os
+import socket
 import sys
 import tempfile
+import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -270,6 +273,231 @@ class MatchStatusTests(unittest.TestCase):
             crate._match_status([], (set(), set()), set(), "rate limit"),
             ("NOT FOUND (rate limit)", ""),
         )
+
+
+def _run_one_shot_socket_server(mode, request_methods):
+    """Start a local TCP server that accepts connections and responds according to mode.
+
+    mode: 'close', 'stall', 'cutoff', or 'bad_json'.
+    Returns (port, stop_event, thread).
+    """
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    srv.settimeout(0.05)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+    conns = []
+    handlers = []
+
+    def handle(conn):
+        try:
+            conn.settimeout(1.0)
+            try:
+                data = conn.recv(4096)
+            except OSError:
+                data = b""
+            first_line = data.split(b"\r\n", 1)[0].decode("ascii", "replace")
+            if first_line:
+                request_methods.append(first_line.split(" ", 1)[0])
+            if mode == "close":
+                conn.close()
+            elif mode == "stall":
+                stop.wait(0.5)
+                conn.close()
+            elif mode == "cutoff":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{")
+                conn.close()
+            elif mode == "bad_json":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnot")
+                conn.close()
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def serve():
+        try:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                conns.append(conn)
+                ht = threading.Thread(target=handle, args=(conn,), daemon=True)
+                handlers.append(ht)
+                ht.start()
+        finally:
+            for ht in handlers:
+                ht.join(timeout=2)
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            srv.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    return port, stop, t
+
+
+class DiscogsCallSocketTests(unittest.TestCase):
+    def _call_against_socket(self, mode, method):
+        requests = []
+        port, stop, t = _run_one_shot_socket_server(mode, requests)
+        orig_open = crate._opener.open
+
+        def fast_open(req, timeout=30):
+            return orig_open(req, timeout=0.1)
+
+        try:
+            dc = crate.Discogs("tok")
+            with mock.patch.object(crate, "API", f"http://127.0.0.1:{port}"), \
+                 mock.patch.object(crate._opener, "open", side_effect=fast_open), \
+                 mock.patch("time.sleep"):
+                with self.assertRaises(RuntimeError) as ctx:
+                    dc.call(method, "/test")
+            return requests, str(ctx.exception)
+        finally:
+            stop.set()
+            t.join(timeout=2)
+
+    def test_post_does_not_retry_on_close_stall_cutoff_or_bad_json(self):
+        for mode in ("close", "stall", "cutoff", "bad_json"):
+            with self.subTest(mode=mode):
+                requests, msg = self._call_against_socket(mode, "POST")
+                self.assertEqual(requests, ["POST"])
+                self.assertIn("may have been added or removed", msg)
+
+    def test_get_retries_then_raises_runtime_error(self):
+        for mode in ("close", "stall", "cutoff", "bad_json"):
+            with self.subTest(mode=mode):
+                requests, _ = self._call_against_socket(mode, "GET")
+                self.assertEqual(requests, ["GET", "GET", "GET"])
+
+
+class ResilienceAndRateLimitTests(unittest.TestCase):
+    def test_cmd_add_timeout_on_row_2_warns_and_adds_row_3(self):
+        dc = crate.Discogs("tok")
+        dc._user = "u"
+        responses = []
+        for inst in (101, 103):
+            r = mock.MagicMock()
+            r.headers = {}
+            r.read.return_value = f'{{"instance_id": {inst}}}'.encode()
+            r.__enter__.return_value = r
+            r.__exit__.return_value = False
+            responses.append(r)
+
+        def fake_open(req, timeout=30):
+            if "/releases/2" in req.full_url:
+                raise TimeoutError("timed out")
+            return responses.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                review = Path(tmp) / "review.csv"
+                review.write_text(
+                    "input,status,pick,c1,c2,c3,c4\n"
+                    "row1,ok,r1,,,\n"
+                    "row2,ok,r2,,,\n"
+                    "row3,ok,r3,,,\n",
+                    encoding="utf-8",
+                )
+                buf = io.StringIO()
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     mock.patch.object(crate._opener, "open", side_effect=fake_open), \
+                     mock.patch.object(dc, "is_vinyl", return_value=(True, None)), \
+                     redirect_stdout(buf):
+                    crate.cmd_add(SimpleNamespace(review=str(review), folder=1, yes=True))
+                logs = list(Path(tmp).glob("added-*.csv"))
+                self.assertEqual(len(logs), 1)
+                with logs[0].open(newline="", encoding="utf-8") as f:
+                    logged = list(csv.DictReader(f))
+            finally:
+                os.chdir(old_cwd)
+
+        out = buf.getvalue()
+        self.assertIn("may have been added", out)
+        self.assertIn("2/3 added.", out)
+        self.assertEqual([r["input"] for r in logged], ["row1", "row3"])
+
+    def test_cmd_quick_find_error_prints_error_and_prompts_next(self):
+        dc = mock.Mock()
+        dc.username = "u"
+        dc.collection_index.return_value = (set(), set())
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     mock.patch.object(crate, "find", side_effect=[RuntimeError("GET /database/search -> HTTP 500:")]), \
+                     mock.patch("builtins.input", side_effect=["A - B", ""]) as inp, \
+                     redirect_stdout(buf):
+                    crate.cmd_quick(SimpleNamespace(folder=1))
+            finally:
+                os.chdir(old_cwd)
+        self.assertEqual(inp.call_count, 2)
+        self.assertIn("HTTP 500", buf.getvalue())
+
+    def test_main_turns_runtime_and_os_error_into_one_line_exit(self):
+        for exc in (RuntimeError("boom"), OSError("disk full")):
+            with self.subTest(exc=type(exc).__name__):
+                err_buf = io.StringIO()
+                with mock.patch.object(sys, "argv", ["crate.py", "dupes"]), \
+                     mock.patch.object(crate, "cmd_dupes", side_effect=exc), \
+                     redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        crate.main()
+                msg = str(ctx.exception)
+                self.assertTrue(msg)
+                self.assertNotIn("\n", msg)
+                self.assertIn(str(exc), msg)
+
+    def test_ctrl_c_during_rate_limit_pause_keeps_finished_add_in_log(self):
+        dc = crate.Discogs("tok")
+        dc._user = "u"
+        resp1 = mock.MagicMock()
+        resp1.headers = {"X-Discogs-Ratelimit-Remaining": "2"}
+        resp1.read.return_value = b'{"instance_id": 501}'
+        resp1.__enter__.return_value = resp1
+        resp1.__exit__.return_value = False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                review = Path(tmp) / "review.csv"
+                review.write_text(
+                    "input,status,pick,c1,c2,c3,c4\n"
+                    "row1,ok,r1,,,\n"
+                    "row2,ok,r2,,,\n",
+                    encoding="utf-8",
+                )
+                buf = io.StringIO()
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     mock.patch.object(crate._opener, "open", return_value=resp1), \
+                     mock.patch.object(dc, "is_vinyl", return_value=(True, None)), \
+                     mock.patch("time.sleep", side_effect=KeyboardInterrupt), \
+                     redirect_stdout(buf):
+                    with self.assertRaises(KeyboardInterrupt):
+                        crate.cmd_add(SimpleNamespace(review=str(review), folder=1, yes=True))
+                logs = list(Path(tmp).glob("added-*.csv"))
+                self.assertEqual(len(logs), 1)
+                with logs[0].open(newline="", encoding="utf-8") as f:
+                    logged = list(csv.DictReader(f))
+            finally:
+                os.chdir(old_cwd)
+
+        self.assertIn("Waiting for Discogs' rate limit...", buf.getvalue())
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0]["input"], "row1")
+        self.assertEqual(logged[0]["instance_id"], "501")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ import csv
 import difflib
 import getpass
 import hmac
+import http.client
 import json
 import os
 import secrets
@@ -76,8 +77,30 @@ class Discogs:
     def __init__(self, token):
         self._auth = "Discogs token" "=" + token  # Discogs' Authorization scheme
         self._user = None
+        self._wait_until = 0.0
+
+    def _wait_for_pace(self):
+        wait = self._wait_until - time.monotonic()
+        self._wait_until = 0.0
+        if wait > 0:
+            print("Waiting for Discogs' rate limit...")
+            time.sleep(wait)
+
+    @staticmethod
+    def _retry_network_error(method, path, attempt, e):
+        detail = e.reason if isinstance(e, urllib.error.URLError) else e
+        if method != "GET":
+            raise RuntimeError(
+                f"Network error during {method} {path}: {detail} "
+                "(the record may have been added or removed; check Discogs)"
+            )
+        if attempt < 2:
+            time.sleep(3)
+            return
+        raise RuntimeError(f"Network error: {detail}")
 
     def call(self, method, path, params=None):
+        self._wait_for_pace()
         url = API + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
@@ -98,11 +121,8 @@ class Discogs:
                 if self._retry_http_error(e, method, path, attempt):
                     continue
                 return None
-            except urllib.error.URLError as e:
-                if attempt < 2:
-                    time.sleep(3)
-                    continue
-                raise RuntimeError(f"Network error: {e.reason}")
+            except (OSError, http.client.HTTPException, json.JSONDecodeError) as e:
+                self._retry_network_error(method, path, attempt, e)
         raise RuntimeError("Still rate-limited after several retries; try again in a minute.")
 
     @staticmethod
@@ -122,12 +142,12 @@ class Discogs:
         finally:
             e.close()
 
-    @staticmethod
-    def _pace(headers):
-        # 60 requests/min window. Slow down before we hit the wall.
+    def _pace(self, headers):
+        # 60 requests/min window. Slow down before the next request, not after this reply,
+        # so an interrupt during the pause never loses a finished add from the undo log.
         rem = headers.get("X-Discogs-Ratelimit-Remaining")
         if rem is not None and rem.isdigit() and int(rem) <= 3:
-            time.sleep(20)
+            self._wait_until = time.monotonic() + 20
 
     @property
     def username(self):
@@ -551,7 +571,11 @@ def cmd_quick(args):
                 break
             if not line:
                 break
-            cands = find(dc, line)
+            try:
+                cands = find(dc, line)
+            except (RuntimeError, ValueError) as e:
+                print(f"  error: {e}\n")
+                continue
             if not cands:
                 print("  no match. Try different spelling, or paste a Discogs URL as the line.\n")
                 continue
@@ -953,6 +977,8 @@ def main():
         args.fn(args)
     except KeyboardInterrupt:
         print("\nStopped.")
+    except (RuntimeError, OSError) as e:
+        sys.exit(f"Error: {e}")
 
 
 if __name__ == "__main__":

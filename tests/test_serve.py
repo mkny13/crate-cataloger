@@ -1,6 +1,8 @@
 import http.client
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -276,6 +278,251 @@ class ServeHandlerTests(unittest.TestCase):
         self.assertNotIn("ok", undo_resp)
         self.assertIn(inst_id, added)
         self.assertEqual(self._last_st.coll, ({100: 1}, {10: 1}))
+
+
+class ServePageScriptTests(unittest.TestCase):
+    @staticmethod
+    def _extract_script():
+        m = re.search(r"<script>(.*)</script>", crate.PAGE, re.DOTALL)
+        if not m:
+            raise AssertionError("Could not find <script> block in crate.PAGE")
+        return m.group(1)
+
+    def _run_page_scenarios(self, scenarios_js):
+        script = self._extract_script()
+        harness = f"""
+class El {{
+  constructor(tag, id = '') {{
+    this.tagName = tag;
+    this.id = id;
+    this.children = [];
+    this._textContent = '';
+    this.parent = null;
+    this.disabled = false;
+    this.checked = false;
+    this.value = '';
+    this.className = '';
+    this.src = '';
+    this.loading = '';
+    this.onclick = null;
+    this.onsubmit = null;
+    this.onchange = null;
+  }}
+  get textContent() {{
+    if (this.children.length) {{
+      return this.children.map(ch => ch.textContent).join('');
+    }}
+    return this._textContent;
+  }}
+  set textContent(v) {{
+    this._textContent = String(v);
+    this.children = [];
+  }}
+  appendChild(ch) {{
+    this.children.push(ch);
+    ch.parent = this;
+    return ch;
+  }}
+  prepend(ch) {{
+    this.children.unshift(ch);
+    ch.parent = this;
+  }}
+  remove() {{
+    if (this.parent) {{
+      this.parent.children = this.parent.children.filter(x => x !== this);
+      this.parent = null;
+    }}
+  }}
+  focus() {{}}
+}}
+
+const elements = {{
+  q: new El('input', 'q'),
+  c: new El('div', 'c'),
+  log: new El('div', 'log'),
+  cov: new El('input', 'cov'),
+  f: new El('form', 'f'),
+}};
+
+globalThis.document = {{
+  getElementById(id) {{ return elements[id] || null; }},
+  createElement(tag) {{ return new El(tag); }},
+}};
+globalThis.location = {{ hash: '#k=test-key' }};
+globalThis.localStorage = {{}};
+globalThis.confirm = () => true;
+globalThis.fetch = async () => {{ throw new Error('fetch not mocked'); }};
+
+{script}
+
+(async () => {{
+  {scenarios_js}
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"""
+        proc = subprocess.run(
+            ["node", "-e", harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"node failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+        )
+        return json.loads(proc.stdout)
+
+    def test_find_handles_403_413_rejected_fetch_and_bad_json(self):
+        out = self._run_page_scenarios("""
+const results = {};
+async function runFind(mockFetch) {
+  globalThis.fetch = mockFetch;
+  elements.q.value = 'Miles Davis - Kind of Blue';
+  elements.c.textContent = '';
+  try {
+    await elements.f.onsubmit({ preventDefault() {} });
+    return { text: elements.c.textContent, err: null };
+  } catch (e) {
+    return { text: elements.c.textContent, err: String(e) };
+  }
+}
+
+results.s403 = await runFind(async () => ({ status: 403, ok: false, json: async () => ({}) }));
+results.s413 = await runFind(async () => ({ status: 413, ok: false, json: async () => ({}) }));
+results.net = await runFind(async () => { throw new TypeError('Failed to fetch'); });
+results.badjson = await runFind(async () => ({ status: 200, ok: true, json: async () => { throw new SyntaxError('bad'); } }));
+console.log(JSON.stringify(results));
+""")
+        for key in ("s403", "s413", "net", "badjson"):
+            self.assertIsNone(out[key]["err"], f"{key} threw: {out[key]['err']}")
+            self.assertNotIn("No match", out[key]["text"])
+            self.assertNotIn("Searching...", out[key]["text"])
+            self.assertTrue(out[key]["text"], f"{key} left empty status")
+        self.assertEqual(
+            out["s403"]["text"],
+            "This page is from an earlier run. Open the new link from the computer.",
+        )
+        self.assertIn("413", out["s413"]["text"])
+
+    def test_add_handles_403_413_rejected_fetch_and_bad_json(self):
+        out = self._run_page_scenarios("""
+const results = {};
+async function runAdd(mockFetch) {
+  globalThis.fetch = mockFetch;
+  elements.log.children = [];
+  elements.c.textContent = '';
+  try {
+    await add('m10', 'Artist - Album');
+    const row = elements.log.children[0];
+    return {
+      cText: elements.c.textContent,
+      logText: row ? row.children[0].textContent : '',
+      hasUndo: row ? row.children.length > 1 : false,
+      err: null,
+    };
+  } catch (e) {
+    return { cText: elements.c.textContent, logText: '', hasUndo: false, err: String(e) };
+  }
+}
+
+results.s403 = await runAdd(async () => ({ status: 403, ok: false, json: async () => ({}) }));
+results.s413 = await runAdd(async () => ({ status: 413, ok: false, json: async () => ({}) }));
+results.net = await runAdd(async () => { throw new TypeError('Failed to fetch'); });
+results.badjson = await runAdd(async () => ({ status: 200, ok: true, json: async () => { throw new SyntaxError('bad'); } }));
+console.log(JSON.stringify(results));
+""")
+        for key in ("s403", "s413", "net", "badjson"):
+            self.assertIsNone(out[key]["err"], f"{key} threw: {out[key]['err']}")
+            self.assertNotIn("Added", out[key]["logText"])
+            self.assertNotIn("Adding...", out[key]["cText"])
+            self.assertFalse(out[key]["hasUndo"], f"{key} should not attach Undo button on error")
+            self.assertTrue(out[key]["logText"].startswith("ERROR: "), out[key]["logText"])
+        self.assertIn(
+            "This page is from an earlier run. Open the new link from the computer.",
+            out["s403"]["logText"],
+        )
+        self.assertIn("413", out["s413"]["logText"])
+        self.assertIn("may have been added", out["net"]["logText"].lower())
+        self.assertIn("search again", out["net"]["logText"].lower())
+
+    def test_undo_handles_403_413_rejected_fetch_and_reenables_button(self):
+        out = self._run_page_scenarios("""
+const results = {};
+async function runUndo(mockFetch) {
+  elements.log.children = [];
+  note('Added: Artist - Album', 42);
+  const row = elements.log.children[0];
+  const span = row.children[0];
+  const btn = row.children[1];
+  globalThis.fetch = mockFetch;
+  try {
+    await btn.onclick();
+    return {
+      text: span.textContent,
+      disabled: btn.disabled,
+      stillInDom: row.children.includes(btn),
+      err: null,
+    };
+  } catch (e) {
+    return {
+      text: span.textContent,
+      disabled: btn.disabled,
+      stillInDom: row.children.includes(btn),
+      err: String(e),
+    };
+  }
+}
+
+results.s403 = await runUndo(async () => ({ status: 403, ok: false, json: async () => ({}) }));
+results.s413 = await runUndo(async () => ({ status: 413, ok: false, json: async () => ({}) }));
+results.net = await runUndo(async () => { throw new TypeError('Failed to fetch'); });
+console.log(JSON.stringify(results));
+""")
+        for key in ("s403", "s413", "net"):
+            self.assertIsNone(out[key]["err"], f"{key} threw: {out[key]['err']}")
+            self.assertNotIn("Removed", out[key]["text"])
+            self.assertFalse(out[key]["disabled"], f"{key} left Undo button disabled")
+            self.assertTrue(out[key]["stillInDom"], f"{key} removed Undo button on failure")
+            self.assertTrue(out[key]["text"].startswith("ERROR: "), out[key]["text"])
+        self.assertIn(
+            "This page is from an earlier run. Open the new link from the computer.",
+            out["s403"]["text"],
+        )
+        self.assertIn("413", out["s413"]["text"])
+
+    def test_happy_path_find_add_undo(self):
+        out = self._run_page_scenarios("""
+globalThis.fetch = async (url, opts) => {
+  if (url.startsWith('/api/find')) {
+    return { status: 200, ok: true, json: async () => ([{ ref: 'm10', label: 'Artist - Album', owned: false }]) };
+  }
+  if (url === '/api/add') {
+    return { status: 200, ok: true, json: async () => ({ ok: true, id: 77 }) };
+  }
+  if (url === '/api/undo') {
+    return { status: 200, ok: true, json: async () => ({ ok: true }) };
+  }
+  throw new Error('unexpected url: ' + url);
+};
+elements.q.value = 'Artist - Album';
+await elements.f.onsubmit({ preventDefault() {} });
+const candCount = elements.c.children.length;
+elements.c.children[0].onclick();
+await new Promise(r => setTimeout(r, 0));
+const afterAdd = elements.log.children[0].children[0].textContent;
+const undoBtn = elements.log.children[0].children[1];
+await undoBtn.onclick();
+const afterUndo = elements.log.children[0].children[0].textContent;
+const undoRemoved = !elements.log.children[0].children.includes(undoBtn);
+console.log(JSON.stringify({ candCount, afterAdd, afterUndo, undoRemoved }));
+""")
+        self.assertEqual(out["candCount"], 2)  # candidate button + Skip button
+        self.assertEqual(out["afterAdd"], "Added: Artist - Album")
+        self.assertEqual(out["afterUndo"], "Removed: Artist - Album")
+        self.assertTrue(out["undoRemoved"])
 
 
 if __name__ == "__main__":

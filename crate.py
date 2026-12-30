@@ -544,16 +544,28 @@ const H={'X-Crate-Key':new URLSearchParams(location.hash.slice(1)).get('k')||''}
 const cov=document.getElementById('cov');
 try{cov.checked=localStorage.covers==='1'}catch(e){}
 cov.onchange=()=>{try{localStorage.covers=cov.checked?'1':'0'}catch(e){}};
+async function api(url,opts,mayHaveActed){
+  let r;
+  try{r=await fetch(url,{headers:H,...opts})}
+  catch(e){return{error:mayHaveActed?'Connection lost; the record may have been added. Search again to check.':'Connection lost. Check that serve is still running and try again.'}}
+  if(r.status===403)return{error:'This page is from an earlier run. Open the new link from the computer.'};
+  let j;
+  try{j=await r.json()}
+  catch(e){return r.ok?{error:'Invalid server response'}:{error:'Request failed ('+r.status+')'}}
+  if(!r.ok)return{error:(j&&j.error)||('Request failed ('+r.status+')')};
+  if(!j||typeof j!=='object')return{error:'Invalid server response'};
+  return j;
+}
 function note(t,id){const d=document.createElement('div'),s=document.createElement('span');s.textContent=t;d.appendChild(s);
   if(id){const u=document.createElement('button');u.textContent='Undo';
-    u.onclick=async()=>{u.disabled=true;const r=await fetch('/api/undo',{method:'POST',headers:H,body:JSON.stringify({id})});
-      const j=await r.json();if(j.error){u.disabled=false;s.textContent='ERROR: '+j.error}
+    u.onclick=async()=>{u.disabled=true;const j=await api('/api/undo',{method:'POST',body:JSON.stringify({id})});
+      if(j.error){u.disabled=false;s.textContent='ERROR: '+j.error}
       else{s.textContent='Removed: '+t.replace('Added: ','');u.remove()}}
     d.appendChild(u)}
   log.prepend(d)}
 document.getElementById('f').onsubmit=async e=>{
   e.preventDefault();line=q.value.trim();if(!line)return;c.textContent='Searching...';
-  const r=await fetch('/api/find?q='+encodeURIComponent(line)+(cov.checked?'&thumbs=1':''),{headers:H});const j=await r.json();
+  const j=await api('/api/find?q='+encodeURIComponent(line)+(cov.checked?'&thumbs=1':''));
   c.textContent='';
   if(j.error){c.textContent=j.error;return}
   if(!j.length)c.textContent='No match. Try different spelling or paste a Discogs URL.';
@@ -567,8 +579,8 @@ document.getElementById('f').onsubmit=async e=>{
 };
 async function add(ref,shown){
   c.textContent='Adding...';
-  const r=await fetch('/api/add',{method:'POST',headers:H,body:JSON.stringify({line,ref})});
-  const j=await r.json();note(j.error?('ERROR: '+j.error):('Added: '+shown),j.error?null:j.id);
+  const j=await api('/api/add',{method:'POST',body:JSON.stringify({line,ref})},true);
+  note(j.error?('ERROR: '+j.error):('Added: '+shown),j.error?null:j.id);
   c.textContent='';q.value='';q.focus();
 }
 </script></body></html>"""

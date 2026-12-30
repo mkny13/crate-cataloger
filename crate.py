@@ -387,7 +387,7 @@ def owned(c, coll):
 
 
 def resolve(dc, ref):
-    """'m123' / 'r456' / a Discogs URL / a bare number (treated as a release) -> release id."""
+    """'m123' / 'r456' / a Discogs URL -> release id."""
     ref = ref.strip()
     m = re.search(r"/(master|release)/(\d+)", ref)
     if m:
@@ -396,8 +396,6 @@ def resolve(dc, ref):
         return dc.main_release(int(ref[1:]))
     if ref.lower().startswith("r") and ref[1:].isdigit():
         return int(ref[1:])
-    if ref.isdigit():
-        return int(ref)
     raise ValueError(f"Don't understand pick '{ref}'")
 
 

@@ -161,5 +161,116 @@ class QuickAndDupesCommands(unittest.TestCase):
         self.assertIn("3 copies, 2 pressings", buf.getvalue())
 
 
+class CmdMatchTests(unittest.TestCase):
+    def test_second_match_preserves_existing_review_and_numbers_new(self):
+        dc = mock.Mock()
+        dc.username = "u"
+        dc.collection_index.return_value = (set(), set())
+        cands = [
+            {**cand("m1", "Weezer - Weezer", master_id=1), "score": 0.5},
+            {**cand("m2", "Weezer - Pinkerton", master_id=2), "score": 0.4},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "LIST.txt"
+            src.write_text("Weezer - Weezer\n", encoding="utf-8")
+
+            with mock.patch.object(crate, "client", return_value=dc), \
+                 mock.patch.object(crate, "find", return_value=cands):
+                buf1 = io.StringIO()
+                with redirect_stdout(buf1):
+                    crate.cmd_match(SimpleNamespace(list=str(src)))
+
+                first_out = tmp_path / "LIST.review.csv"
+                self.assertTrue(first_out.exists())
+                # Simulate manual pick filled in by hand.
+                first_out.write_text(
+                    first_out.read_text(encoding="utf-8").replace(",CHECK,,", ",CHECK,2,"),
+                    encoding="utf-8",
+                )
+                first_bytes = first_out.read_bytes()
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    crate.cmd_match(SimpleNamespace(list=str(src)))
+
+                second_out = tmp_path / "LIST-2.review.csv"
+                self.assertEqual(first_out.read_bytes(), first_bytes)
+                self.assertTrue(second_out.exists())
+                self.assertTrue(second_out.name.endswith(".review.csv"))
+                self.assertIn(f"Wrote {second_out}", buf2.getvalue())
+                self.assertIn("python3 crate.py add LIST-2.review.csv", buf2.getvalue())
+
+                buf3 = io.StringIO()
+                with redirect_stdout(buf3):
+                    crate.cmd_match(SimpleNamespace(list=str(src)))
+
+                third_out = tmp_path / "LIST-3.review.csv"
+                self.assertEqual(first_out.read_bytes(), first_bytes)
+                self.assertTrue(third_out.exists())
+                self.assertIn(f"Wrote {third_out}", buf3.getvalue())
+
+
+class MatchStatusTests(unittest.TestCase):
+    def test_ambiguous_with_top_owned_returns_check(self):
+        cands = [
+            {**cand("m1", "Weezer - Weezer", master_id=1), "score": 0.90},
+            {**cand("m2", "Weezer - Weezer", master_id=2), "score": 0.90},
+            {**cand("m3", "Weezer - Weezer", master_id=3), "score": 0.90},
+        ]
+        picked = set()
+        status, pick = crate._match_status(cands, (set(), {1}), picked, "")
+        self.assertEqual((status, pick), ("CHECK (#1 already owned)", ""))
+        self.assertEqual(picked, set())
+
+    def test_weak_match_with_top_owned_returns_check(self):
+        cands = [{**cand("m1", "Miles Davis - Kind Of Blue", master_id=10), "score": 0.70}]
+        picked = set()
+        status, pick = crate._match_status(cands, (set(), {10}), picked, "")
+        self.assertEqual((status, pick), ("CHECK (#1 already owned)", ""))
+        self.assertEqual(picked, set())
+
+    def test_unconfident_unowned_returns_check(self):
+        cands = [{**cand("m1", "Miles Davis - Kind Of Blue", master_id=10), "score": 0.70}]
+        picked = set()
+        status, pick = crate._match_status(cands, (set(), set()), picked, "")
+        self.assertEqual((status, pick), ("CHECK", ""))
+        self.assertEqual(picked, set())
+
+    def test_confident_owned_via_coll_returns_owned(self):
+        cands = [
+            {**cand("m1", "Weezer - Pinkerton", release_id=101, master_id=2), "score": 0.95},
+            {**cand("m2", "Weezer - Weezer", master_id=1), "score": 0.50},
+        ]
+        self.assertEqual(
+            crate._match_status(cands, (set(), {2}), set(), ""),
+            ("OWNED", ""),
+        )
+        self.assertEqual(
+            crate._match_status(cands, ({101}, set()), set(), ""),
+            ("OWNED", ""),
+        )
+
+    def test_confident_owned_via_picked_masters_returns_owned(self):
+        cands = [{**cand("m2", "Weezer - Pinkerton", master_id=2), "score": 0.95}]
+        picked = {2}
+        status, pick = crate._match_status(cands, (set(), set()), picked, "")
+        self.assertEqual((status, pick), ("OWNED", ""))
+
+    def test_confident_unowned_returns_ok_and_records_master(self):
+        cands = [{**cand("m2", "Weezer - Pinkerton", master_id=2), "score": 0.95}]
+        picked = set()
+        status, pick = crate._match_status(cands, (set(), set()), picked, "")
+        self.assertEqual((status, pick), ("ok", "1"))
+        self.assertEqual(picked, {2})
+
+    def test_empty_cands_returns_not_found(self):
+        self.assertEqual(crate._match_status([], (set(), set()), set(), ""), ("NOT FOUND", ""))
+        self.assertEqual(
+            crate._match_status([], (set(), set()), set(), "rate limit"),
+            ("NOT FOUND (rate limit)", ""),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

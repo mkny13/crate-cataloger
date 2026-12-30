@@ -781,13 +781,14 @@ def _match_status(cands, coll, picked_masters, err):
     if not cands:
         return "NOT FOUND" + (f" ({err[:60]})" if err else ""), ""
     top = cands[0]
-    if owned(top, coll) or (top["master_id"] and top["master_id"] in picked_masters):
+    is_owned = owned(top, coll) or (top["master_id"] and top["master_id"] in picked_masters)
+    if not is_confident(cands):
+        return ("CHECK (#1 already owned)" if is_owned else "CHECK"), ""
+    if is_owned:
         return "OWNED", ""
-    if is_confident(cands):
-        if top["master_id"]:
-            picked_masters.add(top["master_id"])
-        return "ok", "1"
-    return "CHECK", ""
+    if top["master_id"]:
+        picked_masters.add(top["master_id"])
+    return "ok", "1"
 
 
 def cmd_match(args):
@@ -797,7 +798,10 @@ def cmd_match(args):
     lines = [l for l in lines if l and not l.startswith("#")]
     print(f"Discogs user: {dc.username}. Loading collection for duplicate checks...")
     coll = dc.collection_index()
-    out = src.with_suffix(".review.csv")
+    out, n = src.with_suffix(".review.csv"), 1
+    while out.exists():
+        n += 1
+        out = src.with_name(f"{src.stem}-{n}.review.csv")
     counts = {"ok": 0, "CHECK": 0, "NOT FOUND": 0, "OWNED": 0}
     picked_masters = set()
     with open(out, "w", newline="", encoding="utf-8") as f:

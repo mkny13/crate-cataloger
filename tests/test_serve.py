@@ -20,7 +20,7 @@ class _StubLog:
 
 
 class ServeHandlerTests(unittest.TestCase):
-    def _start_server(self, coll, responder):
+    def _start_server(self, coll, responder, log=None, added=None):
         dc = crate.Discogs("token")
         dc._user = "testuser"
         calls = []
@@ -30,8 +30,8 @@ class ServeHandlerTests(unittest.TestCase):
             return responder(method, path, params)
 
         dc.call = call
-        log = _StubLog()
-        added = {}
+        log = log if log is not None else _StubLog()
+        added = added if added is not None else {}
         lock = threading.Lock()
         key = "test-key"
         ip = "127.0.0.1"
@@ -47,6 +47,7 @@ class ServeHandlerTests(unittest.TestCase):
         srv = crate.ThreadingHTTPServer((ip, 0), crate._Handler)
         port = srv.server_address[1]
         srv.RequestHandlerClass = crate._make_handler(dc, coll, log, added, lock, key, ip, port, 1)
+        self._last_st = srv.RequestHandlerClass.st
 
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
@@ -201,6 +202,80 @@ class ServeHandlerTests(unittest.TestCase):
 
         delete_calls = [c for c in calls if c[0] == "DELETE"]
         self.assertEqual(delete_calls, [])
+
+    def test_s3_discogs_add_raises_on_none_or_missing_instance_id(self):
+        dc = crate.Discogs("token")
+        dc._user = "testuser"
+        post_reply = [None]
+
+        def call(method, path, params=None):
+            if method == "GET" and path == "/releases/100":
+                return {"formats": [{"name": "Vinyl"}], "master_id": 10}
+            if method == "POST":
+                return post_reply[0]
+            raise AssertionError(f"Unexpected call: {method} {path}")
+
+        dc.call = call
+        with self.assertRaises(RuntimeError):
+            dc.add(100, 999)
+
+        post_reply[0] = {}
+        with self.assertRaises(RuntimeError):
+            dc.add(100, 999)
+
+    def test_s3_discogs_remove_raises_on_none(self):
+        dc = crate.Discogs("token")
+        dc._user = "testuser"
+        dc.call = lambda method, path, params=None: None
+
+        with self.assertRaisesRegex(RuntimeError, "folder"):
+            dc.remove(100, 1, 904)
+
+    def test_s3_api_add_404_returns_error_and_mutates_nothing(self):
+        base_responder = self._make_responder()
+
+        def responder(method, path, params):
+            if method == "POST":
+                return None
+            return base_responder(method, path, params)
+
+        log = _StubLog()
+        added = {}
+        ip, port, key, _ = self._start_server((set(), set()), responder, log=log, added=added)
+
+        status, resp = self._request(ip, port, key, "POST", "/api/add", {"ref": "m10", "line": "Artist - Album"})
+        self.assertEqual(status, 200)
+        self.assertIn("error", resp)
+        self.assertNotIn("ok", resp)
+        self.assertEqual(log.rows, [])
+        self.assertEqual(added, {})
+        self.assertEqual(self._last_st.coll, ({}, {}))
+
+    def test_s3_api_undo_404_returns_error_and_keeps_state(self):
+        base_responder = self._make_responder()
+        delete_returns_none = {"active": False}
+
+        def responder(method, path, params):
+            if method == "DELETE" and delete_returns_none["active"]:
+                return None
+            return base_responder(method, path, params)
+
+        log = _StubLog()
+        added = {}
+        ip, port, key, _ = self._start_server((set(), set()), responder, log=log, added=added)
+
+        status, added_resp = self._request(ip, port, key, "POST", "/api/add", {"ref": "m10", "line": "Artist - Album"})
+        self.assertEqual(status, 200)
+        self.assertTrue(added_resp["ok"])
+        inst_id = added_resp["id"]
+
+        delete_returns_none["active"] = True
+        status, undo_resp = self._request(ip, port, key, "POST", "/api/undo", {"id": inst_id})
+        self.assertEqual(status, 200)
+        self.assertIn("error", undo_resp)
+        self.assertNotIn("ok", undo_resp)
+        self.assertIn(inst_id, added)
+        self.assertEqual(self._last_st.coll, ({100: 1}, {10: 1}))
 
 
 if __name__ == "__main__":

@@ -10,15 +10,9 @@ ALLOWED_YIELD_GIT_SUBCOMMANDS = frozenset({"add", "commit", "push", "status"})
 SHELL_OPERATOR_CHARS = frozenset(";|&<>()\n\r")
 BLOCKED_SHELL_TOKENS = frozenset({";", "|", "||", "&", "<", ">", ">>", "<<", "(", ")", "\n", "\r"})
 
-_HEREDOC_COMMIT_MSG_RE = re.compile(
+_HEREDOC_START_RE = re.compile(
     r'(?P<lead>^|[ \t=])(?P<quote>"?)\$\(\s*cat[ \t]+<<'
-    r"(?:"
-    r"'(?P<delim1>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\r?\n(?:.*?\r?\n)?(?P=delim1)"
-    r"|"
-    r"-'(?P<delim2>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\r?\n(?:.*?\r?\n)?\t*(?P=delim2)"
-    r")"
-    r'[ \t]*\r?\n[ \t]*\)(?P=quote)(?=$|[ \t\r\n])',
-    re.DOTALL,
+    r"(?P<dash>-?)'(?P<delim>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\r?\n",
 )
 
 
@@ -29,13 +23,46 @@ def _extract_commit_heredocs(command: str) -> tuple[str, set[str]]:
     while prefix in command:
         prefix += "_"
 
-    def _replace(match: re.Match[str]) -> str:
-        token = f"{prefix}{len(heredoc_tokens)}__"
-        heredoc_tokens.add(token)
-        return f"{match.group('lead')}{token}"
+    parts: list[str] = []
+    pos = 0
+    while pos < len(command):
+        match = _HEREDOC_START_RE.search(command, pos)
+        if match is None:
+            parts.append(command[pos:])
+            break
 
-    normalized = _HEREDOC_COMMIT_MSG_RE.sub(_replace, command)
-    return normalized, heredoc_tokens
+        quote = match.group("quote")
+        dash = match.group("dash")
+        delim = match.group("delim")
+        end_re = re.compile(rf"[ \t]*\){re.escape(quote)}(?=$|[ \t\r\n])")
+
+        idx = match.end()
+        replaced = False
+        while idx <= len(command):
+            nl = command.find("\n", idx)
+            if nl == -1:
+                break
+            line = command[idx:nl]
+            if line.endswith("\r"):
+                line = line[:-1]
+            is_closing = (line.lstrip("\t") == delim) if dash else (line == delim)
+            if is_closing:
+                end_match = end_re.match(command, nl + 1)
+                if end_match is not None:
+                    token = f"{prefix}{len(heredoc_tokens)}__"
+                    heredoc_tokens.add(token)
+                    parts.append(command[pos : match.start("quote")])
+                    parts.append(token)
+                    pos = end_match.end()
+                    replaced = True
+                break
+            idx = nl + 1
+
+        if not replaced:
+            parts.append(command[pos : match.end()])
+            pos = match.end()
+
+    return "".join(parts), heredoc_tokens
 
 
 def _is_yield_allowed_command(tool_name: str, command: str) -> bool:

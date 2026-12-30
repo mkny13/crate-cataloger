@@ -174,6 +174,8 @@ class TestPreToolUseHook(unittest.TestCase):
             'git commit -m "`id`"',
             'git commit -m "$(cat <<EOF\n$(id)\nEOF\n)"',
             "git commit -m \"$(cat <<'EOF'\nhi\nEOF\n; id)\"",
+            "git commit -m \"$(cat <<'EOF'\nhi\nEOF\nprintf SIDE_EFFECT >&2\ncat <<'EOF'\nmore\nEOF\n)\"",
+            "git commit -m \"$(cat <<-'EOM'\n\thi\n\tEOM\nprintf SIDE_EFFECT >&2\ncat <<-'EOM'\n\tmore\n\tEOM\n)\"",
             "git push \"$(cat <<'EOF'\nhi\nEOF\n)\"",
             "cd /tmp/wt",
             "cd /tmp/wt && ls",

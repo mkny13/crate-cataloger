@@ -344,7 +344,7 @@ def find(dc, line):
         return cands
     fixed = spell_fix(base)
     if fixed and norm(fixed) != norm(base):
-        fcands = _search(dc, fixed)
+        fcands = _search(dc, fixed, typed=base)
         for c in fcands:
             c["fixed"] = fixed
         cands = _dedupe(fcands + cands)
@@ -365,7 +365,7 @@ def spell_fix(line):
         return None
 
 
-def _score_results(kind, line, results):
+def _score_results(kind, line, results, typed=None):
     cands = []
     for rank, r in enumerate(results):
         if kind == "master":
@@ -375,12 +375,14 @@ def _score_results(kind, line, results):
         else:
             c = _release_cand(line, r, rank, with_have=True)
         if c is not None:
+            if typed:
+                c["score"] = similarity(typed, r.get("title", ""))
             cands.append(c)
     cands.sort(key=lambda c: c["sort"], reverse=True)
     return _dedupe(cands)[:N_CANDIDATES]
 
 
-def _first_hit(dc, line):
+def _first_hit(dc, line, typed=None):
     """Try structured artist+title searches then free-text ones; stop on a strong match."""
     artist, title = split_line(line)
     q = _strip_dash(line)
@@ -392,22 +394,23 @@ def _first_hit(dc, line):
     attempts.append(("release", {"q": q, "format": "Vinyl"}))
 
     best = []
+    k = "sort" if typed else "score"
     for kind, params in attempts:
         results = dc.search(kind, **params)
         if not results:
             continue
-        cands = _score_results(kind, line, results)
+        cands = _score_results(kind, line, results, typed=typed)
         if not cands:
             continue
-        if cands[0]["score"] >= FIX_BELOW:
+        if cands[0][k] >= FIX_BELOW:
             return cands
-        if not best or cands[0]["score"] > best[0]["score"]:
+        if not best or cands[0][k] > best[0][k]:
             best = cands
     return best
 
 
-def _search(dc, line):
-    return _first_hit(dc, line)
+def _search(dc, line, typed=None):
+    return _first_hit(dc, line, typed=typed)
 
 
 def is_confident(cands):
@@ -426,6 +429,12 @@ def label(c):
     yr = f" ({c['year']})" if c["year"] else ""
     fix = "✎ " if c.get("fixed") else ""
     return f"{fix}{c['ref']} · {c['title']}{yr}"
+
+
+def _cell_ref(cell):
+    """Extract the leading m<id>/r<id> reference from a candidate cell."""
+    m = re.search(r"(?:^|\s)([mr]\d+)", cell)
+    return m.group(1) if m else cell.split(" · ")[0]
 
 
 def owned(c, coll):
@@ -882,7 +891,7 @@ def _plan_from_rows(rows, coll):
             if not cell:
                 print(f"  skip (no candidate {p}): {r['input']}")
                 continue
-            ref, shown = cell.split(" · ")[0], cell
+            ref, shown = _cell_ref(cell), cell
         else:
             ref = shown = p
         second_ok = (r.get("status") or "").strip().upper() == "OWNED"

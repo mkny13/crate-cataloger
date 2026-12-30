@@ -209,6 +209,54 @@ class TestPreToolUseHook(unittest.TestCase):
             self.assertEqual(res.stdout, "")
             self.assertIn("yield delivered", res.stderr)
 
+    def test_yield_blocks_git_push_exec_and_receive_pack_options(self):
+        """During a yield, git push --receive-pack/--exec (and abbreviations) are blocked while plain push passes."""
+        import json
+
+        runs_dir = self.test_dir / "runs"
+        run_id = "run-yield-push-opts"
+        yield_file = runs_dir / run_id / "yield"
+        yield_file.parent.mkdir(parents=True, exist_ok=True)
+        yield_file.write_text("stop requested")
+
+        env = {
+            "MAHLER_RUN_ID": run_id,
+            "MAHLER_RUNS_DIR": str(runs_dir),
+        }
+
+        blocked_push_commands = (
+            "git push --receive-pack=evil /tmp/repo",
+            "git push --receive-pack evil /tmp/repo",
+            "git push --exec=evil /tmp/repo",
+            "git push --exec evil /tmp/repo",
+            "git push --e=evil /tmp/repo",
+            "git push --e evil /tmp/repo",
+            "git push --ex=evil /tmp/repo",
+            "git push --exe=evil /tmp/repo",
+            "git push --rece=evil /tmp/repo",
+            "git push --rece evil /tmp/repo",
+            "git push --receive=evil /tmp/repo",
+            "git push --receive-p=evil /tmp/repo",
+            "git status && git push --receive-pack=evil /tmp/repo",
+        )
+        for cmd in blocked_push_commands:
+            payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}})
+            res = self.run_hook(env, stdin_data=payload)
+            self.assertEqual(res.returncode, 2, f"Expected {cmd!r} to be blocked")
+            self.assertEqual(res.stdout, "")
+            self.assertIn("yield delivered", res.stderr)
+
+        allowed_push_commands = (
+            "git push -u origin HEAD",
+            "git push -u origin HEAD 2>&1",
+            "git push origin -- --exec=not-an-option",
+            "git push origin -- --receive-pack=not-an-option",
+        )
+        for cmd in allowed_push_commands:
+            payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}})
+            res = self.run_hook(env, stdin_data=payload)
+            self.assertEqual(res.returncode, 0, f"Expected {cmd!r} to be allowed, stderr={res.stderr!r}")
+
     def test_lease_check_good_lease_exits_zero(self):
         """Good lease on gh pr create/merge exits 0 using real tool_input.command payload."""
         import json

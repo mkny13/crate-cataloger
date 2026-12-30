@@ -386,5 +386,108 @@ class SearchOrderAndVinylFilter(unittest.TestCase):
         self.assertEqual([c["ref"] for c in cands], ["m5", "r12"])
 
 
+class TypoCorrectedMatchAndAdd(unittest.TestCase):
+    def test_c4_unrelated_spell_fix_is_not_prepicked(self):
+        def search(kind, **params):
+            if kind == "master" and params.get("artist") == "Taylor Swift":
+                return [{"id": 5, "title": "Taylor Swift - 1989", "year": "2014"}]
+            return []
+
+        dc = mock.Mock()
+        dc.search.side_effect = search
+        with mock.patch.object(crate, "spell_fix", return_value="Taylor Swift - 1989"):
+            cands = crate.find(dc, "Zzyzx Road Band - Live At Bob's Barn")
+
+        self.assertEqual([c["ref"] for c in cands], ["m5"])
+        self.assertFalse(crate.is_confident(cands))
+        status, pick = crate._match_status(cands, (set(), set()), set(), "")
+        self.assertEqual((status, pick), ("CHECK", ""))
+
+    def test_c4_close_spell_fix_can_still_be_ok_and_keeps_discogs_order(self):
+        def search(kind, **params):
+            if kind == "master" and params.get("artist") == "Chuck Mangione":
+                return [
+                    {"id": 10, "title": "Chuck Mangione - Feels So Good", "year": "1977"},
+                    {"id": 11, "title": "Chuck Mangione - Feels So Good (Live)", "year": "1978"},
+                ]
+            return []
+
+        dc = mock.Mock()
+        dc.search.side_effect = search
+        with mock.patch.object(crate, "spell_fix", return_value="Chuck Mangione - Feels So Good"):
+            cands = crate.find(dc, "magione - feels so good")
+
+        self.assertEqual([c["ref"] for c in cands], ["m10", "m11"])
+        self.assertTrue(crate.is_confident(cands))
+        status, pick = crate._match_status(cands, (set(), set()), set(), "")
+        self.assertEqual((status, pick), ("ok", "1"))
+
+    def test_c5_cell_ref_all_label_forms_and_damaged_separator(self):
+        for ref, mid, rid in (("m5", 5, None), ("r42", None, 42)):
+            for fixed in (None, "Corrected - Title"):
+                for year in ("", "1977"):
+                    c = crate._cand(ref, "Artist - Title", year, 0.9, 0.9, mid, rid, "")
+                    if fixed:
+                        c["fixed"] = fixed
+                    cell = crate.label(c)
+                    self.assertEqual(crate._cell_ref(cell), ref, f"failed for {cell!r}")
+
+        self.assertEqual(crate._cell_ref("✎ m5 - Taylor Swift - 1989"), "m5")
+        self.assertEqual(crate._cell_ref("✎ r42  Artist - Title"), "r42")
+
+    def test_c5_match_pick_1_and_add_corrected_candidate(self):
+        dc = crate.Discogs("token")
+        dc._user = "u"
+        added_calls = []
+
+        def search(kind, **params):
+            if kind == "master" and params.get("artist") == "Chuck Mangione":
+                return [{"id": 10, "title": "Chuck Mangione - Feels So Good", "year": "1977"}]
+            return []
+
+        def call(method, path, params=None):
+            added_calls.append((method, path))
+            if path == "/masters/10":
+                return {"main_release": 100}
+            if path == "/releases/100":
+                return {"formats": [{"name": "Vinyl"}], "master_id": 10}
+            if path == "/users/u/collection/folders/1/releases/100":
+                return {"instance_id": 777}
+            raise AssertionError(f"unexpected call {method} {path}")
+
+        dc.search = search
+        dc.collection_index = lambda: (set(), set())
+        dc.call = call
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lst = Path(tmp) / "want.txt"
+            lst.write_text("magione - feels so good\n", encoding="utf-8")
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     mock.patch.object(crate, "spell_fix", return_value="Chuck Mangione - Feels So Good"), \
+                     redirect_stdout(io.StringIO()):
+                    crate.cmd_match(SimpleNamespace(list=str(lst)))
+                    review = lst.with_suffix(".review.csv")
+                    with open(review, newline="", encoding="utf-8") as f:
+                        rows = list(csv.DictReader(f))
+                    self.assertEqual(rows[0]["status"], "ok")
+                    self.assertEqual(rows[0]["pick"], "1")
+                    self.assertTrue(rows[0]["c1"].startswith("✎ m10 · "))
+                    crate.cmd_add(SimpleNamespace(review=str(review), folder=1, yes=True))
+            finally:
+                os.chdir(old_cwd)
+
+        self.assertEqual(
+            added_calls,
+            [
+                ("GET", "/masters/10"),
+                ("GET", "/releases/100"),
+                ("POST", "/users/u/collection/folders/1/releases/100"),
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

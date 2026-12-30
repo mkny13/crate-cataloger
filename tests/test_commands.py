@@ -1,3 +1,4 @@
+import csv
 import io
 import os
 import sys
@@ -270,6 +271,103 @@ class MatchStatusTests(unittest.TestCase):
             crate._match_status([], (set(), set()), set(), "rate limit"),
             ("NOT FOUND (rate limit)", ""),
         )
+
+
+class DuplicateAddTests(unittest.TestCase):
+    """C1: nothing already in the collection gets a second copy without asking."""
+
+    def setUp(self):
+        self.owned = []  # collection items
+        self.posts = []
+        self.dc = crate.Discogs("dummy-token")
+        self.dc._user = "u"
+        self.dc.call = self.call
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+
+    def call(self, method, path, params=None):
+        if method == "POST":
+            rid = int(path.rsplit("/", 1)[1])
+            self.posts.append(rid)
+            self.owned.append(item(rid, "A", "B", master_id=self.masters().get(rid, 0)))
+            return {"instance_id": len(self.posts)}
+        if path.endswith("/collection/folders/0/releases"):
+            return {"releases": list(self.owned), "pagination": {"pages": 1}}
+        if path.startswith("/releases/"):
+            rid = int(path.rsplit("/", 1)[1])
+            return {"formats": [{"name": "Vinyl"}], "master_id": self.masters().get(rid)}
+        if path.startswith("/masters/"):
+            return {"main_release": int(path.rsplit("/", 1)[1]) * 10}
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    @staticmethod
+    def masters():
+        return {70: 7}
+
+    def add(self, *rows):
+        Path("r.csv").write_text("input,status,pick,c1\n" + "".join(r + "\n" for r in rows), encoding="utf-8")
+        buf = io.StringIO()
+        with mock.patch.object(crate, "client", return_value=self.dc), redirect_stdout(buf):
+            crate.cmd_add(SimpleNamespace(review="r.csv", folder=1, yes=True))
+        return buf.getvalue()
+
+    def test_adding_same_review_file_twice_posts_once(self):
+        rows = ("A - B,ok,1,r40 · A - B", "C - D,ok,1,m7 · C - D")
+        self.add(*rows)
+        out = self.add(*rows)
+        self.assertEqual(self.posts, [40, 70])
+        self.assertIn("already owned, skipped: A - B", out)
+        self.assertIn("already owned, skipped: C - D", out)
+        self.assertEqual(len(list(Path(".").glob("added-*.csv"))), 1)
+
+    def test_duplicates_within_one_file_post_once(self):
+        out = self.add("A - B,ok,1,r40 · A - B",
+                       "a - b,CHECK,https://www.discogs.com/release/40-x,",
+                       "C - D,ok,r70,",
+                       "c - d,ok,m7,")
+        self.assertEqual(self.posts, [40, 70])
+        self.assertIn("already owned, skipped: a - b", out)
+        self.assertIn("already owned, skipped: c - d", out)
+
+    def test_owned_status_with_pick_is_still_added_as_second_copy(self):
+        self.owned = [item(40, "A", "B")]
+        out = self.add("A - B,OWNED,1,r40 · A - B")
+        self.assertEqual(self.posts, [40])
+        self.assertIn("(second copy)", out)
+
+    def quick_url(self, answer):
+        self.owned = [item(40, "A", "B")]
+        url = "https://www.discogs.com/release/40-x"
+        with mock.patch("builtins.input", return_value=answer) as inp, redirect_stdout(io.StringIO()):
+            res = crate._quick_pick(self.dc, url, [], self.dc.collection_index())
+        inp.assert_called_once_with("  Already owned. Add a second copy? [y/N] ")
+        return res, url
+
+    def test_quick_owned_url_declined(self):
+        self.assertIsNone(self.quick_url("")[0])
+
+    def test_quick_owned_url_accepted(self):
+        res, url = self.quick_url("y")
+        self.assertEqual(res, (40, None, url))
+
+    def test_quick_owned_master_ref_asks(self):
+        self.owned = [item(71, "A", "B", master_id=7)]
+        with mock.patch("builtins.input", return_value="n"), redirect_stdout(io.StringIO()):
+            self.assertIsNone(crate._quick_pick(self.dc, "m7", [], self.dc.collection_index()))
+
+    def test_masterless_title_listed_twice_is_added_once(self):
+        Path("list.txt").write_text("A - B\na - b\n", encoding="utf-8")
+        cands = [{**cand("r50", "A - B", release_id=50), "score": 1.0}]
+        with mock.patch.object(crate, "client", return_value=self.dc), \
+             mock.patch.object(crate, "find", return_value=cands), redirect_stdout(io.StringIO()):
+            crate.cmd_match(SimpleNamespace(list="list.txt"))
+            with open("list.review.csv", newline="", encoding="utf-8") as f:
+                statuses = [(r["status"], r["pick"]) for r in csv.DictReader(f)]
+            crate.cmd_add(SimpleNamespace(review="list.review.csv", folder=1, yes=True))
+        self.assertEqual(statuses, [("ok", "1"), ("OWNED", "")])
+        self.assertEqual(self.posts, [50])
 
 
 if __name__ == "__main__":

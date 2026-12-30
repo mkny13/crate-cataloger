@@ -199,6 +199,8 @@ class VinylOnly(unittest.TestCase):
 
     def test_add_by_master_makes_three_requests(self):
         def responder(method, path, params):
+            if path == "/users/u/collection/folders/0/releases":
+                return {"releases": [], "pagination": {"pages": 1}}
             if path == "/masters/50":
                 return {"main_release": 100}
             if path == "/releases/100":
@@ -225,6 +227,7 @@ class VinylOnly(unittest.TestCase):
         self.assertEqual(
             [c[:2] for c in calls],
             [
+                ("GET", "/users/u/collection/folders/0/releases"),  # one duplicate check per run
                 ("GET", "/masters/50"),
                 ("GET", "/releases/100"),
                 ("POST", "/users/u/collection/folders/1/releases/100"),

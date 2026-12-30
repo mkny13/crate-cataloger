@@ -1,4 +1,5 @@
 import http.client
+import io
 import json
 import os
 import re
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -278,6 +280,45 @@ class ServeHandlerTests(unittest.TestCase):
         self.assertNotIn("ok", undo_resp)
         self.assertIn(inst_id, added)
         self.assertEqual(self._last_st.coll, ({100: 1}, {10: 1}))
+
+    def _assert_call_errors_answered(self, method, path, body=None):
+        cases = [
+            SystemExit("Discogs rejected the token (401). Run: python3 crate.py setup"),
+            TimeoutError(),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            json.JSONDecodeError("Expecting value", "", 0),
+        ]
+        for exc in cases:
+            with self.subTest(error=type(exc).__name__):
+                def responder(method, path, params, exc=exc):
+                    raise exc
+
+                added = {456: (123, None)}
+                log = _StubLog()
+                ip, port, key, _ = self._start_server((set(), set()), responder, log=log, added=added)
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    status, resp = self._request(ip, port, key, method, path, body)
+
+                self.assertEqual(status, 200)
+                self.assertEqual(list(resp), ["error"])
+                self.assertTrue(resp["error"].strip())
+                lines = out.getvalue().splitlines()
+                self.assertEqual(len(lines), 1, lines)
+                self.assertIn(path.split("?")[0], lines[0])
+                self.assertEqual(added, {456: (123, None)})
+                self.assertEqual(log.rows, [])
+                warned = "may have been added" in resp["error"]
+                self.assertEqual(warned, path == "/api/add" and isinstance(exc, TimeoutError))
+
+    def test_s6_find_answers_when_call_raises(self):
+        self._assert_call_errors_answered("GET", "/api/find?q=Artist%20-%20Album")
+
+    def test_s6_add_answers_when_call_raises(self):
+        self._assert_call_errors_answered("POST", "/api/add", {"ref": "r100", "line": "Artist - Album"})
+
+    def test_s6_undo_answers_when_call_raises(self):
+        self._assert_call_errors_answered("POST", "/api/undo", {"id": 456})
 
 
 class ServePageScriptTests(unittest.TestCase):

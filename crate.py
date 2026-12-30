@@ -248,11 +248,11 @@ class Discogs:
 # ---------------------------------------------------------------- matching
 
 def norm(s):
-    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    s = "".join(ch for ch in unicodedata.normalize("NFKD", s) if not unicodedata.combining(ch))
     s = s.lower()
     s = re.sub(r"\(\d+\)", "", s)          # Discogs artist disambiguators: "Nirvana (2)"
     s = s.replace("*", "").replace("&", " and ")
-    s = re.sub(r"[^a-z0-9 ]+", " ", s)
+    s = re.sub(r"[\W_]+", " ", s)
     s = re.sub(r"\bthe\b", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
@@ -266,13 +266,36 @@ def _strip_dash(line):
     return re.sub(r"\s+[-–—]\s+", " ", line)
 
 
+_ROMAN_RE = re.compile(r"^(?:x{1,3}(?:ix|iv|v?i{0,3})|x{1,3}|ix|iv|vi{0,3}|i{1,3})$")
+
+
 def similarity(query, result_title):
-    return difflib.SequenceMatcher(None, norm(query), norm(result_title)).ratio()
+    a, b = norm(query), norm(result_title)
+    if not a or not b:
+        return 0.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
 
 
-def _cand(ref, title, year, score, sort, master_id, release_id, thumb):
+def _title_numerals(title):
+    tokens = norm(title).split()
+    nums = re.findall(r"\d+", " ".join(tokens))
+    romans = [t for t in tokens if _ROMAN_RE.match(t)]
+    return nums, romans
+
+
+def _split_confident(query, result_title):
+    q_artist, q_title = split_line(query)
+    c_artist, c_title = split_line(result_title)
+    if not q_artist or not c_artist:
+        return True
+    if min(similarity(q_artist, c_artist), similarity(q_title, c_title)) < CONFIDENT:
+        return False
+    return _title_numerals(q_title) == _title_numerals(c_title)
+
+
+def _cand(ref, title, year, score, sort, master_id, release_id, thumb, title_ok=True):
     return {"ref": ref, "title": title, "year": year or "", "score": score, "sort": sort,
-            "master_id": master_id, "release_id": release_id, "thumb": thumb or ""}
+            "master_id": master_id, "release_id": release_id, "thumb": thumb or "", "title_ok": title_ok}
 
 
 def _release_detail(r):
@@ -286,7 +309,8 @@ def _release_cand(line, r, rank, *, with_detail=False, with_have=False):
     fmt = r.get("format")
     if not master and fmt and "Vinyl" not in fmt:
         return None
-    score = similarity(line, r.get("title", ""))
+    raw_title = r.get("title", "")
+    score = similarity(line, raw_title)
     tiebreak = -0.01 * rank
     if with_have:
         tiebreak += min(r.get("community", {}).get("have", 0), 5000) / 1_000_000
@@ -297,7 +321,8 @@ def _release_cand(line, r, rank, *, with_detail=False, with_have=False):
             title += f" [{detail}]"
     ref = ("m" + str(master)) if master else "r" + str(r["id"])
     return _cand(ref, title, r.get("year"), score, score + tiebreak,
-                 master, None if master else r["id"], r.get("thumb"))
+                 master, None if master else r["id"], r.get("thumb"),
+                 title_ok=_split_confident(line, raw_title))
 
 
 def find_hinted(dc, base, hints):
@@ -399,15 +424,18 @@ def spell_fix(line):
 def _score_results(kind, line, results, typed=None):
     cands = []
     for rank, r in enumerate(results):
+        raw_title = r.get("title", "")
         if kind == "master":
-            score = similarity(line, r.get("title", ""))
+            score = similarity(line, raw_title)
             c = _cand("m" + str(r["id"]), r.get("title", "?"), r.get("year"),
-                      score, score - 0.01 * rank, r["id"], None, r.get("thumb"))
+                      score, score - 0.01 * rank, r["id"], None, r.get("thumb"),
+                      title_ok=_split_confident(typed or line, raw_title))
         else:
             c = _release_cand(line, r, rank, with_have=True)
         if c is not None:
             if typed:
-                c["score"] = similarity(typed, r.get("title", ""))
+                c["score"] = similarity(typed, raw_title)
+                c["title_ok"] = _split_confident(typed, raw_title)
             cands.append(c)
     cands.sort(key=lambda c: c["sort"], reverse=True)
     return _dedupe(cands)[:N_CANDIDATES]
@@ -445,7 +473,7 @@ def _search(dc, line, typed=None):
 
 
 def is_confident(cands):
-    if not cands or cands[0]["score"] < CONFIDENT:
+    if not cands or cands[0]["score"] < CONFIDENT or not cands[0].get("title_ok", True):
         return False
     return len(cands) == 1 or cands[0]["score"] - cands[1]["score"] >= MARGIN
 

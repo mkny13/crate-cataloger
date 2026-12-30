@@ -158,6 +158,8 @@ class TestPreToolUseHook(unittest.TestCase):
             'git commit -m ""',
             'git commit -m "fix #12"',
             "git commit -m 'literal ${x} #1'",
+            "git commit -m 'line1\nline2'",
+            "git commit -m 'msg # note'",
         )
         for cmd in allowed_commands:
             payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}})
@@ -188,6 +190,8 @@ class TestPreToolUseHook(unittest.TestCase):
             "git status ; ls",
             "git status | cat",
             "git status\nls",
+            "git status\nrm -rf foo",
+            "git status # c\nrm -rf foo",
             # shlex/Bash parsing differences that would run a hidden command
             "git status 2>&1#note; printf SIDE_EFFECT",
             "git status x#y; printf SIDE_EFFECT",

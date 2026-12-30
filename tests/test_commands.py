@@ -806,5 +806,127 @@ eval(process.env.PAGE_SCRIPT);
         self.assertEqual(res.returncode, 0, msg=res.stderr or res.stdout)
 
 
+class SpreadsheetEncodingTests(unittest.TestCase):
+    def _mock_dc(self):
+        dc = mock.Mock()
+        dc.username = "u"
+        dc.collection_index.return_value = (set(), set())
+        dc.collection_items.return_value = []
+        dc.main_release.return_value = 202
+        dc._add_with_master.return_value = (901, 2)
+        return dc
+
+    def test_outputs_write_utf8_sig_bom(self):
+        dc = self._mock_dc()
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                src = Path(tmp) / "list.txt"
+                src.write_text("Weezer - Weezer\n", encoding="utf-8")
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     mock.patch.object(crate, "find", return_value=[{**cand("m1", "Weezer - Weezer", master_id=1), "score": 0.95}]), \
+                     redirect_stdout(io.StringIO()):
+                    crate.cmd_match(SimpleNamespace(list=str(src)))
+                    crate.cmd_dupes(SimpleNamespace())
+                with redirect_stdout(io.StringIO()), crate.AddLog(1) as log:
+                    log.write(10, 901, "Weezer - Weezer")
+
+                self.assertTrue((Path(tmp) / "list.review.csv").read_bytes().startswith(b"\xef\xbb\xbf"))
+                dupes = list(Path(tmp).glob("dupes-*.csv"))
+                self.assertEqual(len(dupes), 1)
+                self.assertTrue(dupes[0].read_bytes().startswith(b"\xef\xbb\xbf"))
+                self.assertTrue(log.path.read_bytes().startswith(b"\xef\xbb\xbf"))
+            finally:
+                os.chdir(old_cwd)
+
+    def test_add_and_undo_work_with_and_without_bom(self):
+        for enc in ("utf-8", "utf-8-sig"):
+            with self.subTest(encoding=enc):
+                dc = self._mock_dc()
+                with tempfile.TemporaryDirectory() as tmp:
+                    old_cwd = os.getcwd()
+                    os.chdir(tmp)
+                    try:
+                        review = Path(tmp) / "review.csv"
+                        review.write_text(
+                            "input,status,pick,c1,c2,c3,c4\n"
+                            "Weezer - Weezer,CHECK,1,m2 · Weezer - Weezer,,,\n",
+                            encoding=enc,
+                        )
+                        log_path = Path(tmp) / "added.csv"
+                        log_path.write_text(
+                            "release_id,instance_id,folder,input\n"
+                            "202,901,1,Weezer - Weezer\n",
+                            encoding=enc,
+                        )
+                        with mock.patch.object(crate, "client", return_value=dc), \
+                             mock.patch("builtins.input", return_value="y"), \
+                             redirect_stdout(io.StringIO()):
+                            crate.cmd_add(SimpleNamespace(review=str(review), folder=1, yes=True))
+                            crate.cmd_undo(SimpleNamespace(log=str(log_path)))
+                        dc.main_release.assert_called_once_with(2)
+                        dc._add_with_master.assert_called_once_with(202, 1, check_vinyl=False)
+                        dc.remove.assert_called_once_with("202", "1", "901")
+                    finally:
+                        os.chdir(old_cwd)
+
+    def test_add_resolves_mojibake_separator_in_candidate_cell(self):
+        dc = self._mock_dc()
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                review = Path(tmp) / "review.csv"
+                review.write_text(
+                    "input,status,pick,c1,c2,c3,c4\n"
+                    "Weezer - Weezer,CHECK,1,m2 Â· Weezer - Weezer,,,\n",
+                    encoding="utf-8-sig",
+                )
+                buf = io.StringIO()
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     redirect_stdout(buf):
+                    crate.cmd_add(SimpleNamespace(review=str(review), folder=1, yes=True))
+                dc.main_release.assert_called_once_with(2)
+                dc._add_with_master.assert_called_once_with(202, 1, check_vinyl=False)
+                self.assertIn("1/1 added.", buf.getvalue())
+            finally:
+                os.chdir(old_cwd)
+
+    def test_cp1252_files_exit_with_csv_utf8_hint(self):
+        dc = self._mock_dc()
+        bad_bytes = b"input,status,pick,c1\nWeezer,CHECK,1,m2 \xb7 Weezer\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "bad.csv"
+            p.write_bytes(bad_bytes)
+            with mock.patch.object(crate, "client", return_value=dc):
+                for fn, args in (
+                    (crate.cmd_match, SimpleNamespace(list=str(p))),
+                    (crate.cmd_add, SimpleNamespace(review=str(p), folder=1, yes=True)),
+                    (crate.cmd_undo, SimpleNamespace(log=str(p))),
+                ):
+                    with self.subTest(cmd=fn.__name__):
+                        with self.assertRaises(SystemExit) as ctx:
+                            fn(args)
+                        self.assertIn("save it as CSV UTF-8", str(ctx.exception))
+
+    def test_match_skips_comment_on_bom_prefixed_first_line(self):
+        dc = self._mock_dc()
+        seen = []
+
+        def fake_find(_dc, line):
+            seen.append(line)
+            return [{**cand("m1", line, master_id=1), "score": 0.95}]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "list.txt"
+            src.write_bytes("\ufeff# my crate\nWeezer - Weezer\n".encode("utf-8"))
+            with mock.patch.object(crate, "client", return_value=dc), \
+                 mock.patch.object(crate, "find", side_effect=fake_find), \
+                 redirect_stdout(io.StringIO()):
+                crate.cmd_match(SimpleNamespace(list=str(src)))
+        self.assertEqual(seen, ["Weezer - Weezer"])
+
+
 if __name__ == "__main__":
     unittest.main()

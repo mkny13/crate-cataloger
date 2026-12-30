@@ -502,7 +502,7 @@ class AddLog:
     def write(self, release_id, instance_id, text):
         if self._f is None:
             mode = "a" if self._wrote_header else "w"
-            self._f = open(self.path, mode, newline="", encoding="utf-8")
+            self._f = open(self.path, mode, newline="", encoding="utf-8-sig")
             self._w = csv.writer(self._f)
             if not self._wrote_header:
                 self._w.writerow(["release_id", "instance_id", "folder", "input"])
@@ -892,10 +892,19 @@ def _match_status(cands, coll, picked_masters, err):
     return "ok", "1"
 
 
+def _read_utf8(path, as_csv=False):
+    """Read a text or CSV file as utf-8-sig; exit with a hint on encoding errors."""
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as f:
+            return list(csv.DictReader(f)) if as_csv else f.read().splitlines()
+    except UnicodeDecodeError:
+        sys.exit(f"Can't read {path} as UTF-8 — please save it as CSV UTF-8.")
+
+
 def cmd_match(args):
     dc = client()
     src = Path(args.list)
-    lines = [l.strip() for l in src.read_text(encoding="utf-8").splitlines()]
+    lines = [l.strip() for l in _read_utf8(src)]
     lines = [l for l in lines if l and not l.startswith("#")]
     print(f"Discogs user: {dc.username}. Loading collection for duplicate checks...")
     coll = dc.collection_index()
@@ -905,7 +914,7 @@ def cmd_match(args):
         out = src.with_name(f"{src.stem}-{n}.review.csv")
     counts = {"ok": 0, "CHECK": 0, "NOT FOUND": 0, "OWNED": 0}
     picked_masters = set()
-    with open(out, "w", newline="", encoding="utf-8") as f:
+    with open(out, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["input", "status", "pick", "c1", "c2", "c3", "c4"])
         for n, line in enumerate(lines, 1):
@@ -967,8 +976,7 @@ def _add_row(dc, log, coll, folder, inp, ref, second_ok):
 
 def cmd_add(args):
     dc = client()
-    with open(args.review, newline="", encoding="utf-8") as f:
-        rows = [r for r in csv.DictReader(f) if (r.get("pick") or "").strip()]
+    rows = [r for r in _read_utf8(args.review, as_csv=True) if (r.get("pick") or "").strip()]
     if not rows:
         sys.exit("Nothing has a pick - nothing to add.")
     coll = dc.collection_index()
@@ -992,8 +1000,7 @@ def cmd_add(args):
 
 def cmd_undo(args):
     dc = client()
-    with open(args.log, newline="", encoding="utf-8") as f:
-        rows = list(csv.DictReader(f))
+    rows = _read_utf8(args.log, as_csv=True)
     if input(f"Remove {len(rows)} items listed in {args.log} from your collection? [y/N] ").strip().lower() != "y":
         sys.exit("Cancelled.")
     for r in rows:
@@ -1039,7 +1046,7 @@ def cmd_dupes(_args):
     items = dc.collection_items()
     dupes = _dupe_groups(items)
     out = Path(f"dupes-{datetime.now():%Y%m%d-%H%M%S}.csv")
-    with out.open("w", newline="", encoding="utf-8") as f:
+    with out.open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["artist", "title", "copies", "same_release", "release_id", "instance_id",
                     "folder_id", "year", "label", "format", "url"])

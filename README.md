@@ -70,7 +70,7 @@ Note: this sends the text you typed to Apple's public search API.
 - New items go to the Uncategorized folder. Use `--folder N` on `quick`, `add`, or `serve` to change that.
 - `add -y/--yes` skips the y/N prompt.
 - `serve --port N` (default 8765) and `serve --folder N` select the TCP port and the Discogs folder.
-- Discogs allows 60 API calls/minute. The script slows itself down. Expect about 20–30 records/minute in batch mode.
+- Discogs allows 60 API calls/minute. The script slows itself down. Expect about 20–30 records/minute in batch mode (3 API calls per master, 2 per release).
 - Android: install Termux (from F-Droid), `pkg install python`, copy `crate.py` over, same commands.
 - Tips for matching: `Artist - Title` beats a bare title. For "Various Artists" comps, use `Various - Title`.
 

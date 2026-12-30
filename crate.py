@@ -9,7 +9,7 @@ Commands
   quick                 type a title, press Enter to accept the match, it's added immediately
   match LIST.txt        batch: match every line, write LIST.review.csv for you to check
   add REVIEW.csv        add every row that has something in the "pick" column
-  undo LOG.csv          remove everything a previous quick/add run added
+  undo LOG.csv          remove everything a previous quick/add/serve run added
   serve                 web UI for quick mode, reachable from a phone on your LAN (key-protected)
   dupes                 list albums you own more than once, write dupes-<timestamp>.csv
 
@@ -85,7 +85,7 @@ class Discogs:
             req = urllib.request.Request(
                 url,
                 method=method,
-                data=b"" if method in ("POST", "PUT") else None,
+                data=b"" if method == "POST" else None,
                 headers={"User-Agent": UA,
                          "Authorization": self._auth},
             )
@@ -196,23 +196,25 @@ class Discogs:
         """Every collection instance (a release owned twice appears twice)."""
         return list(self._collection_releases())
 
-    def _add_with_master(self, release_id, folder):
+    def _add_with_master(self, release_id, folder, check_vinyl=True):
         """Add a vinyl release to folder; return (instance_id, master_id)."""
         release_id, folder = _id(release_id, "release_id"), _id(folder, "folder", minimum=1)
-        vinyl, master_id = self.is_vinyl(release_id)
-        if not vinyl:
-            raise RuntimeError(
-                f"Release {release_id} isn't vinyl (this collection is vinyl only); "
-                "pick a vinyl pressing or its master (m<id>)"
-            )
+        master_id = None
+        if check_vinyl:
+            vinyl, master_id = self.is_vinyl(release_id)
+            if not vinyl:
+                raise RuntimeError(
+                    f"Release {release_id} isn't vinyl (this collection is vinyl only); "
+                    "pick a vinyl pressing or its master (m<id>)"
+                )
         res = self.call("POST", f"/users/{self.username}/collection/folders/{folder}/releases/{release_id}")
         instance_id = (res or {}).get("instance_id")
         if not instance_id:
             raise RuntimeError(f"Could not add release {release_id} to folder {folder} (not found or no instance id)")
         return instance_id, master_id
 
-    def add(self, release_id, folder):
-        return self._add_with_master(release_id, folder)[0]
+    def add(self, release_id, folder, check_vinyl=True):
+        return self._add_with_master(release_id, folder, check_vinyl=check_vinyl)[0]
 
     def remove(self, release_id, folder, instance_id):
         release_id, instance_id = _id(release_id, "release_id"), _id(instance_id, "instance_id")
@@ -238,6 +240,10 @@ def norm(s):
 def split_line(line):
     parts = re.split(r"\s+[-–—]\s+", line.strip(), maxsplit=1)
     return (parts[0], parts[1]) if len(parts) == 2 else (None, line.strip())
+
+
+def _strip_dash(line):
+    return re.sub(r"\s+[-–—]\s+", " ", line)
 
 
 def similarity(query, result_title):
@@ -314,7 +320,7 @@ def spell_fix(line):
     """Typo correction: Discogs search is exact-ish, so ask iTunes' typo-tolerant search for the
     closest album and return it as 'Artist - Title'. None if unavailable or no hit."""
     url = "https://itunes.apple.com/search?" + urllib.parse.urlencode(
-        {"term": line.replace(" - ", " "), "entity": "album", "limit": 1})
+        {"term": _strip_dash(line), "entity": "album", "limit": 1})
     try:
         with urllib.request.urlopen(url, timeout=8) as resp:
             hit = json.loads(resp.read())["results"][0]
@@ -331,7 +337,7 @@ def _first_hit(dc, line):
     for kind in ("master", "release"):
         if artist:
             attempts.append((kind, {"artist": artist, "release_title": title}))
-        attempts.append((kind, {"q": line.replace(" - ", " ")}))
+        attempts.append((kind, {"q": _strip_dash(line)}))
 
     for kind, params in attempts:
         results = dc.search(kind, **params)
@@ -482,6 +488,33 @@ def _quick_pick(dc, choice, cands, coll):
     return resolve(dc, choice), None, choice
 
 
+def _need_vinyl_check(choice, cands):
+    if choice in ("", "1", "2", "3", "4"):
+        return bool(cands[int(choice or 1) - 1]["release_id"])
+    return _master_ref(choice) is None
+
+
+def _pick_and_add(dc, log, coll, folder, line, cands):
+    """Prompt for a pick and add it; return False on Ctrl-D to quit, True otherwise."""
+    try:
+        choice = input("  pick [1]: ").strip().lower()
+        picked = _quick_pick(dc, choice, cands, coll)
+        if picked is None:
+            return True
+        rid, master_id, shown = picked
+        inst = dc.add(rid, folder, check_vinyl=_need_vinyl_check(choice, cands))
+        log.write(rid, inst, line)
+        coll[0].add(rid)
+        if master_id:
+            coll[1].add(master_id)
+        print(f"  added: {shown}\n")
+    except EOFError:
+        return False
+    except (RuntimeError, ValueError) as e:
+        print(f"  error: {e}\n")
+    return True
+
+
 def cmd_quick(args):
     dc = client()
     print(f"Discogs user: {dc.username}. Loading your collection for duplicate checks...")
@@ -504,20 +537,8 @@ def cmd_quick(args):
             for i, c in enumerate(cands, 1):
                 flag = "  [ALREADY OWNED]" if owned(c, coll) else ""
                 print(f"  {i}. {label(c)}{flag}")
-            choice = input("  pick [1]: ").strip().lower()
-            try:
-                picked = _quick_pick(dc, choice, cands, coll)
-                if picked is None:
-                    continue
-                rid, master_id, shown = picked
-                inst = dc.add(rid, args.folder)
-                log.write(rid, inst, line)
-                coll[0].add(rid)
-                if master_id:
-                    coll[1].add(master_id)
-                print(f"  added: {shown}\n")
-            except (RuntimeError, ValueError) as e:
-                print(f"  error: {e}\n")
+            if not _pick_and_add(dc, log, coll, args.folder, line, cands):
+                break
 
 
 PAGE = """<!doctype html><html><head><meta charset=utf-8>
@@ -666,7 +687,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, json.dumps({"ok": True}))
             with self.st.lock:
                 rid = resolve(self.st.dc, body["ref"])
-                inst, master_from_release = self.st.dc._add_with_master(rid, self.st.folder)
+                inst, master_from_release = self.st.dc._add_with_master(
+                    rid, self.st.folder, check_vinyl=_master_ref(body["ref"]) is None)
                 self.st.log.write(rid, inst, body.get("line", ""))
                 master = master_from_release or _master_ref(body["ref"])
                 self.st.coll[0][rid] = self.st.coll[0].get(rid, 0) + 1
@@ -810,7 +832,7 @@ def cmd_add(args):
         for inp, ref, _ in plan:
             try:
                 rid = resolve(dc, ref)
-                inst = dc.add(rid, args.folder)
+                inst = dc.add(rid, args.folder, check_vinyl=_master_ref(ref) is None)
                 log.write(rid, inst, inp)
                 ok += 1
                 print(f"  added  {inp}")
@@ -877,7 +899,7 @@ def cmd_dupes(_args):
             for it in g:
                 w.writerow(_dupe_row(it, g))
             first = g[0]["basic_information"]
-            kind = "same release x%d" % len(g) if len(rids) == 1 else "%d different pressings" % len(g)
+            kind = "same release x%d" % len(g) if len(rids) == 1 else f"{len(g)} copies, {len(rids)} pressings"
             print(f"  {', '.join(a['name'] for a in first['artists'])} - {first['title']}  ({kind})")
     print(f"\n{len(items)} items, {len(dupes)} duplicated albums. Details: {out}")
 

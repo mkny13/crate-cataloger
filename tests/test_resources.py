@@ -295,7 +295,8 @@ class AddLogResourceTests(unittest.TestCase):
     @mock.patch("crate.client")
     def test_cmd_add_closes_log_when_add_raises(self, mock_client):
         dc = mock.MagicMock()
-        dc.add.side_effect = [5, KeyboardInterrupt]
+        dc.collection_index.return_value = (set(), set())
+        dc._add_with_master.side_effect = [(5, None), KeyboardInterrupt]
         mock_client.return_value = dc
         with tempfile.TemporaryDirectory() as tmpdir:
             cwd = os.getcwd()

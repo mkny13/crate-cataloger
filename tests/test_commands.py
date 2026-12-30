@@ -1,8 +1,15 @@
+import csv
+import csv
 import io
+import os
+import socket
 import sys
+import tempfile
+import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -116,6 +123,482 @@ class DupeRow(unittest.TestCase):
     def test_url(self):
         it = item(42, "A", "X")
         self.assertEqual(crate._dupe_row(it, [it])[10], "https://www.discogs.com/release/42")
+
+
+class QuickAndDupesCommands(unittest.TestCase):
+    def test_ctrl_d_at_pick_prompt_exits_cleanly(self):
+        dc = mock.Mock()
+        dc.username = "u"
+        dc.collection_index.return_value = (set(), set())
+        cands = [cand("m1", "A - One", master_id=1)]
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     mock.patch.object(crate, "find", return_value=cands), \
+                     mock.patch("builtins.input", side_effect=["A - One", EOFError()]), \
+                     redirect_stdout(io.StringIO()):
+                    crate.cmd_quick(SimpleNamespace(folder=1))
+            finally:
+                os.chdir(old_cwd)
+        dc.add.assert_not_called()
+
+    def test_dupes_prints_copies_and_pressings_for_2_plus_1(self):
+        dc = mock.Mock()
+        dc.username = "u"
+        dc.collection_items.return_value = [
+            item(1, "A", "X", master_id=10, instance_id=101),
+            item(1, "A", "X", master_id=10, instance_id=102),
+            item(2, "A", "X", master_id=10, instance_id=103),
+        ]
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     redirect_stdout(buf):
+                    crate.cmd_dupes(SimpleNamespace())
+            finally:
+                os.chdir(old_cwd)
+        self.assertIn("3 copies, 2 pressings", buf.getvalue())
+
+
+class CmdMatchTests(unittest.TestCase):
+    def test_second_match_preserves_existing_review_and_numbers_new(self):
+        dc = mock.Mock()
+        dc.username = "u"
+        dc.collection_index.return_value = (set(), set())
+        cands = [
+            {**cand("m1", "Weezer - Weezer", master_id=1), "score": 0.5},
+            {**cand("m2", "Weezer - Pinkerton", master_id=2), "score": 0.4},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "LIST.txt"
+            src.write_text("Weezer - Weezer\n", encoding="utf-8")
+
+            with mock.patch.object(crate, "client", return_value=dc), \
+                 mock.patch.object(crate, "find", return_value=cands):
+                buf1 = io.StringIO()
+                with redirect_stdout(buf1):
+                    crate.cmd_match(SimpleNamespace(list=str(src)))
+
+                first_out = tmp_path / "LIST.review.csv"
+                self.assertTrue(first_out.exists())
+                # Simulate manual pick filled in by hand.
+                first_out.write_text(
+                    first_out.read_text(encoding="utf-8").replace(",CHECK,,", ",CHECK,2,"),
+                    encoding="utf-8",
+                )
+                first_bytes = first_out.read_bytes()
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    crate.cmd_match(SimpleNamespace(list=str(src)))
+
+                second_out = tmp_path / "LIST-2.review.csv"
+                self.assertEqual(first_out.read_bytes(), first_bytes)
+                self.assertTrue(second_out.exists())
+                self.assertTrue(second_out.name.endswith(".review.csv"))
+                self.assertIn(f"Wrote {second_out}", buf2.getvalue())
+                self.assertIn("python3 crate.py add LIST-2.review.csv", buf2.getvalue())
+
+                buf3 = io.StringIO()
+                with redirect_stdout(buf3):
+                    crate.cmd_match(SimpleNamespace(list=str(src)))
+
+                third_out = tmp_path / "LIST-3.review.csv"
+                self.assertEqual(first_out.read_bytes(), first_bytes)
+                self.assertTrue(third_out.exists())
+                self.assertIn(f"Wrote {third_out}", buf3.getvalue())
+
+
+class MatchStatusTests(unittest.TestCase):
+    def test_ambiguous_with_top_owned_returns_check(self):
+        cands = [
+            {**cand("m1", "Weezer - Weezer", master_id=1), "score": 0.90},
+            {**cand("m2", "Weezer - Weezer", master_id=2), "score": 0.90},
+            {**cand("m3", "Weezer - Weezer", master_id=3), "score": 0.90},
+        ]
+        picked = set()
+        status, pick = crate._match_status(cands, (set(), {1}), picked, "")
+        self.assertEqual((status, pick), ("CHECK (#1 already owned)", ""))
+        self.assertEqual(picked, set())
+
+    def test_weak_match_with_top_owned_returns_check(self):
+        cands = [{**cand("m1", "Miles Davis - Kind Of Blue", master_id=10), "score": 0.70}]
+        picked = set()
+        status, pick = crate._match_status(cands, (set(), {10}), picked, "")
+        self.assertEqual((status, pick), ("CHECK (#1 already owned)", ""))
+        self.assertEqual(picked, set())
+
+    def test_unconfident_unowned_returns_check(self):
+        cands = [{**cand("m1", "Miles Davis - Kind Of Blue", master_id=10), "score": 0.70}]
+        picked = set()
+        status, pick = crate._match_status(cands, (set(), set()), picked, "")
+        self.assertEqual((status, pick), ("CHECK", ""))
+        self.assertEqual(picked, set())
+
+    def test_confident_owned_via_coll_returns_owned(self):
+        cands = [
+            {**cand("m1", "Weezer - Pinkerton", release_id=101, master_id=2), "score": 0.95},
+            {**cand("m2", "Weezer - Weezer", master_id=1), "score": 0.50},
+        ]
+        self.assertEqual(
+            crate._match_status(cands, (set(), {2}), set(), ""),
+            ("OWNED", ""),
+        )
+        self.assertEqual(
+            crate._match_status(cands, ({101}, set()), set(), ""),
+            ("OWNED", ""),
+        )
+
+    def test_confident_owned_via_picked_masters_returns_owned(self):
+        cands = [{**cand("m2", "Weezer - Pinkerton", master_id=2), "score": 0.95}]
+        picked = {2}
+        status, pick = crate._match_status(cands, (set(), set()), picked, "")
+        self.assertEqual((status, pick), ("OWNED", ""))
+
+    def test_confident_unowned_returns_ok_and_records_master(self):
+        cands = [{**cand("m2", "Weezer - Pinkerton", master_id=2), "score": 0.95}]
+        picked = set()
+        status, pick = crate._match_status(cands, (set(), set()), picked, "")
+        self.assertEqual((status, pick), ("ok", "1"))
+        self.assertEqual(picked, {2})
+
+    def test_empty_cands_returns_not_found(self):
+        self.assertEqual(crate._match_status([], (set(), set()), set(), ""), ("NOT FOUND", ""))
+        self.assertEqual(
+            crate._match_status([], (set(), set()), set(), "rate limit"),
+            ("NOT FOUND (rate limit)", ""),
+        )
+
+
+class DuplicateAddTests(unittest.TestCase):
+    """C1: nothing already in the collection gets a second copy without asking."""
+
+    def setUp(self):
+        self.owned = []  # collection items
+        self.posts = []
+        self.dc = crate.Discogs("dummy-token")
+        self.dc._user = "u"
+        self.dc.call = self.call
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+
+    def call(self, method, path, params=None):
+        if method == "POST":
+            rid = int(path.rsplit("/", 1)[1])
+            self.posts.append(rid)
+            self.owned.append(item(rid, "A", "B", master_id=self.masters().get(rid, 0)))
+            return {"instance_id": len(self.posts)}
+        if path.endswith("/collection/folders/0/releases"):
+            return {"releases": list(self.owned), "pagination": {"pages": 1}}
+        if path.startswith("/releases/"):
+            rid = int(path.rsplit("/", 1)[1])
+            return {"formats": [{"name": "Vinyl"}], "master_id": self.masters().get(rid)}
+        if path.startswith("/masters/"):
+            return {"main_release": int(path.rsplit("/", 1)[1]) * 10}
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    @staticmethod
+    def masters():
+        return {70: 7}
+
+    def add(self, *rows):
+        Path("r.csv").write_text("input,status,pick,c1\n" + "".join(r + "\n" for r in rows), encoding="utf-8")
+        buf = io.StringIO()
+        with mock.patch.object(crate, "client", return_value=self.dc), redirect_stdout(buf):
+            crate.cmd_add(SimpleNamespace(review="r.csv", folder=1, yes=True))
+        return buf.getvalue()
+
+    def test_adding_same_review_file_twice_posts_once(self):
+        rows = ("A - B,ok,1,r40 · A - B", "C - D,ok,1,m7 · C - D")
+        self.add(*rows)
+        out = self.add(*rows)
+        self.assertEqual(self.posts, [40, 70])
+        self.assertIn("already owned, skipped: A - B", out)
+        self.assertIn("already owned, skipped: C - D", out)
+        self.assertEqual(len(list(Path(".").glob("added-*.csv"))), 1)
+
+    def test_duplicates_within_one_file_post_once(self):
+        out = self.add("A - B,ok,1,r40 · A - B",
+                       "a - b,CHECK,https://www.discogs.com/release/40-x,",
+                       "C - D,ok,r70,",
+                       "c - d,ok,m7,")
+        self.assertEqual(self.posts, [40, 70])
+        self.assertIn("already owned, skipped: a - b", out)
+        self.assertIn("already owned, skipped: c - d", out)
+
+    def test_owned_status_with_pick_is_still_added_as_second_copy(self):
+        self.owned = [item(40, "A", "B")]
+        out = self.add("A - B,OWNED,1,r40 · A - B")
+        self.assertEqual(self.posts, [40])
+        self.assertIn("(second copy)", out)
+
+    def quick_url(self, answer):
+        self.owned = [item(40, "A", "B")]
+        url = "https://www.discogs.com/release/40-x"
+        with mock.patch("builtins.input", return_value=answer) as inp, redirect_stdout(io.StringIO()):
+            res = crate._quick_pick(self.dc, url, [], self.dc.collection_index())
+        inp.assert_called_once_with("  Already owned. Add a second copy? [y/N] ")
+        return res, url
+
+    def test_quick_owned_url_declined(self):
+        self.assertIsNone(self.quick_url("")[0])
+
+    def test_quick_owned_url_accepted(self):
+        res, url = self.quick_url("y")
+        self.assertEqual(res, (40, None, url))
+
+    def test_quick_owned_master_ref_asks(self):
+        self.owned = [item(71, "A", "B", master_id=7)]
+        with mock.patch("builtins.input", return_value="n"), redirect_stdout(io.StringIO()):
+            self.assertIsNone(crate._quick_pick(self.dc, "m7", [], self.dc.collection_index()))
+
+    def test_masterless_title_listed_twice_is_added_once(self):
+        Path("list.txt").write_text("A - B\na - b\n", encoding="utf-8")
+        cands = [{**cand("r50", "A - B", release_id=50), "score": 1.0}]
+        with mock.patch.object(crate, "client", return_value=self.dc), \
+             mock.patch.object(crate, "find", return_value=cands), redirect_stdout(io.StringIO()):
+            crate.cmd_match(SimpleNamespace(list="list.txt"))
+            with open("list.review.csv", newline="", encoding="utf-8") as f:
+                statuses = [(r["status"], r["pick"]) for r in csv.DictReader(f)]
+            crate.cmd_add(SimpleNamespace(review="list.review.csv", folder=1, yes=True))
+        self.assertEqual(statuses, [("ok", "1"), ("OWNED", "")])
+        self.assertEqual(self.posts, [50])
+
+
+def _run_one_shot_socket_server(mode, request_methods):
+    """Start a local TCP server that accepts connections and responds according to mode.
+
+    mode: 'close', 'stall', 'cutoff', or 'bad_json'.
+    Returns (port, stop_event, thread).
+    """
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    srv.settimeout(0.05)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+    conns = []
+    handlers = []
+
+    def handle(conn):
+        try:
+            conn.settimeout(1.0)
+            try:
+                data = conn.recv(4096)
+            except OSError:
+                data = b""
+            first_line = data.split(b"\r\n", 1)[0].decode("ascii", "replace")
+            if first_line:
+                request_methods.append(first_line.split(" ", 1)[0])
+            if mode == "close":
+                conn.close()
+            elif mode == "stall":
+                stop.wait(0.5)
+                conn.close()
+            elif mode == "cutoff":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{")
+                conn.close()
+            elif mode == "bad_json":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnot")
+                conn.close()
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def serve():
+        try:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                conns.append(conn)
+                ht = threading.Thread(target=handle, args=(conn,), daemon=True)
+                handlers.append(ht)
+                ht.start()
+        finally:
+            for ht in handlers:
+                ht.join(timeout=2)
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            srv.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    return port, stop, t
+
+
+class DiscogsCallSocketTests(unittest.TestCase):
+    def _call_against_socket(self, mode, method):
+        requests = []
+        port, stop, t = _run_one_shot_socket_server(mode, requests)
+        orig_open = crate._opener.open
+
+        def fast_open(req, timeout=30):
+            return orig_open(req, timeout=0.1)
+
+        try:
+            dc = crate.Discogs("tok")
+            with mock.patch.object(crate, "API", f"http://127.0.0.1:{port}"), \
+                 mock.patch.object(crate._opener, "open", side_effect=fast_open), \
+                 mock.patch("time.sleep"):
+                with self.assertRaises(RuntimeError) as ctx:
+                    dc.call(method, "/test")
+            return requests, str(ctx.exception)
+        finally:
+            stop.set()
+            t.join(timeout=2)
+
+    def test_mutating_methods_do_not_retry_on_close_stall_cutoff_or_bad_json(self):
+        for method in ("POST", "DELETE"):
+            for mode in ("close", "stall", "cutoff", "bad_json"):
+                with self.subTest(method=method, mode=mode):
+                    requests, msg = self._call_against_socket(mode, method)
+                    self.assertEqual(requests, [method])
+                    self.assertIn("may have been added or removed", msg)
+
+    def test_get_retries_then_raises_runtime_error(self):
+        for mode in ("close", "stall", "cutoff", "bad_json"):
+            with self.subTest(mode=mode):
+                requests, _ = self._call_against_socket(mode, "GET")
+                self.assertEqual(requests, ["GET", "GET", "GET"])
+
+
+class ResilienceAndRateLimitTests(unittest.TestCase):
+    def test_cmd_add_timeout_on_row_2_warns_and_adds_row_3(self):
+        dc = crate.Discogs("tok")
+        dc._user = "u"
+        responses = []
+        for inst in (101, 103):
+            r = mock.MagicMock()
+            r.headers = {}
+            r.read.return_value = f'{{"instance_id": {inst}}}'.encode()
+            r.__enter__.return_value = r
+            r.__exit__.return_value = False
+            responses.append(r)
+
+        def fake_open(req, timeout=30):
+            if "/releases/2" in req.full_url:
+                raise TimeoutError("timed out")
+            return responses.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                review = Path(tmp) / "review.csv"
+                review.write_text(
+                    "input,status,pick,c1,c2,c3,c4\n"
+                    "row1,ok,r1,,,\n"
+                    "row2,ok,r2,,,\n"
+                    "row3,ok,r3,,,\n",
+                    encoding="utf-8",
+                )
+                buf = io.StringIO()
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     mock.patch.object(dc, "collection_index", return_value=(set(), set())), \
+                     mock.patch.object(crate._opener, "open", side_effect=fake_open), \
+                     mock.patch.object(dc, "is_vinyl", return_value=(True, None)), \
+                     redirect_stdout(buf):
+                    crate.cmd_add(SimpleNamespace(review=str(review), folder=1, yes=True))
+                logs = list(Path(tmp).glob("added-*.csv"))
+                self.assertEqual(len(logs), 1)
+                with logs[0].open(newline="", encoding="utf-8") as f:
+                    logged = list(csv.DictReader(f))
+            finally:
+                os.chdir(old_cwd)
+
+        out = buf.getvalue()
+        self.assertIn("may have been added", out)
+        self.assertIn("2/3 added.", out)
+        self.assertEqual([r["input"] for r in logged], ["row1", "row3"])
+
+    def test_cmd_quick_find_error_prints_error_and_prompts_next(self):
+        dc = mock.Mock()
+        dc.username = "u"
+        dc.collection_index.return_value = (set(), set())
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     mock.patch.object(crate, "find", side_effect=[RuntimeError("GET /database/search -> HTTP 500:")]), \
+                     mock.patch("builtins.input", side_effect=["A - B", ""]) as inp, \
+                     redirect_stdout(buf):
+                    crate.cmd_quick(SimpleNamespace(folder=1))
+            finally:
+                os.chdir(old_cwd)
+        self.assertEqual(inp.call_count, 2)
+        self.assertIn("HTTP 500", buf.getvalue())
+
+    def test_main_turns_runtime_and_os_error_into_one_line_exit(self):
+        for exc in (RuntimeError("boom"), OSError("disk full")):
+            with self.subTest(exc=type(exc).__name__):
+                err_buf = io.StringIO()
+                with mock.patch.object(sys, "argv", ["crate.py", "dupes"]), \
+                     mock.patch.object(crate, "cmd_dupes", side_effect=exc), \
+                     redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        crate.main()
+                msg = str(ctx.exception)
+                self.assertTrue(msg)
+                self.assertNotIn("\n", msg)
+                self.assertIn(str(exc), msg)
+
+    def test_ctrl_c_during_rate_limit_pause_keeps_finished_add_in_log(self):
+        dc = crate.Discogs("tok")
+        dc._user = "u"
+        resp1 = mock.MagicMock()
+        resp1.headers = {"X-Discogs-Ratelimit-Remaining": "2"}
+        resp1.read.return_value = b'{"instance_id": 501}'
+        resp1.__enter__.return_value = resp1
+        resp1.__exit__.return_value = False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                review = Path(tmp) / "review.csv"
+                review.write_text(
+                    "input,status,pick,c1,c2,c3,c4\n"
+                    "row1,ok,r1,,,\n"
+                    "row2,ok,r2,,,\n",
+                    encoding="utf-8",
+                )
+                buf = io.StringIO()
+                with mock.patch.object(crate, "client", return_value=dc), \
+                     mock.patch.object(dc, "collection_index", return_value=(set(), set())), \
+                     mock.patch.object(crate._opener, "open", return_value=resp1), \
+                     mock.patch.object(dc, "is_vinyl", return_value=(True, None)), \
+                     mock.patch("time.sleep", side_effect=KeyboardInterrupt), \
+                     redirect_stdout(buf):
+                    with self.assertRaises(KeyboardInterrupt):
+                        crate.cmd_add(SimpleNamespace(review=str(review), folder=1, yes=True))
+                logs = list(Path(tmp).glob("added-*.csv"))
+                self.assertEqual(len(logs), 1)
+                with logs[0].open(newline="", encoding="utf-8") as f:
+                    logged = list(csv.DictReader(f))
+            finally:
+                os.chdir(old_cwd)
+
+        self.assertIn("Waiting for Discogs' rate limit...", buf.getvalue())
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0]["input"], "row1")
+        self.assertEqual(logged[0]["instance_id"], "501")
 
 
 if __name__ == "__main__":

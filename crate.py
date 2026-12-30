@@ -9,7 +9,7 @@ Commands
   quick                 type a title, press Enter to accept the match, it's added immediately
   match LIST.txt        batch: match every line, write LIST.review.csv for you to check
   add REVIEW.csv        add every row that has something in the "pick" column
-  undo LOG.csv          remove everything a previous quick/add run added
+  undo LOG.csv          remove everything a previous quick/add/serve run added
   serve                 web UI for quick mode, reachable from a phone on your LAN (key-protected)
   dupes                 list albums you own more than once, write dupes-<timestamp>.csv
 
@@ -21,6 +21,7 @@ import csv
 import difflib
 import getpass
 import hmac
+import http.client
 import json
 import os
 import secrets
@@ -76,8 +77,30 @@ class Discogs:
     def __init__(self, token):
         self._auth = "Discogs token" "=" + token  # Discogs' Authorization scheme
         self._user = None
+        self._wait_until = 0.0
+
+    def _wait_for_pace(self):
+        wait = self._wait_until - time.monotonic()
+        self._wait_until = 0.0
+        if wait > 0:
+            print("Waiting for Discogs' rate limit...")
+            time.sleep(wait)
+
+    @staticmethod
+    def _retry_network_error(method, path, attempt, e):
+        detail = e.reason if isinstance(e, urllib.error.URLError) else e
+        if method != "GET":
+            raise RuntimeError(
+                f"Network error during {method} {path}: {detail} "
+                "(the record may have been added or removed; check Discogs)"
+            )
+        if attempt < 2:
+            time.sleep(3)
+            return
+        raise RuntimeError(f"Network error: {detail}")
 
     def call(self, method, path, params=None):
+        self._wait_for_pace()
         url = API + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
@@ -85,7 +108,7 @@ class Discogs:
             req = urllib.request.Request(
                 url,
                 method=method,
-                data=b"" if method in ("POST", "PUT") else None,
+                data=b"" if method == "POST" else None,
                 headers={"User-Agent": UA,
                          "Authorization": self._auth},
             )
@@ -98,11 +121,8 @@ class Discogs:
                 if self._retry_http_error(e, method, path, attempt):
                     continue
                 return None
-            except urllib.error.URLError as e:
-                if attempt < 2:
-                    time.sleep(3)
-                    continue
-                raise RuntimeError(f"Network error: {e.reason}")
+            except (OSError, http.client.HTTPException, json.JSONDecodeError) as e:
+                self._retry_network_error(method, path, attempt, e)
         raise RuntimeError("Still rate-limited after several retries; try again in a minute.")
 
     @staticmethod
@@ -122,12 +142,12 @@ class Discogs:
         finally:
             e.close()
 
-    @staticmethod
-    def _pace(headers):
-        # 60 requests/min window. Slow down before we hit the wall.
+    def _pace(self, headers):
+        # 60 requests/min window. Slow down before the next request, not after this reply,
+        # so an interrupt during the pause never loses a finished add from the undo log.
         rem = headers.get("X-Discogs-Ratelimit-Remaining")
         if rem is not None and rem.isdigit() and int(rem) <= 3:
-            time.sleep(20)
+            self._wait_until = time.monotonic() + 20
 
     @property
     def username(self):
@@ -196,26 +216,33 @@ class Discogs:
         """Every collection instance (a release owned twice appears twice)."""
         return list(self._collection_releases())
 
-    def _add_with_master(self, release_id, folder):
+    def _add_with_master(self, release_id, folder, check_vinyl=True):
         """Add a vinyl release to folder; return (instance_id, master_id)."""
         release_id, folder = _id(release_id, "release_id"), _id(folder, "folder", minimum=1)
-        vinyl, master_id = self.is_vinyl(release_id)
-        if not vinyl:
-            raise RuntimeError(
-                f"Release {release_id} isn't vinyl (this collection is vinyl only); "
-                "pick a vinyl pressing or its master (m<id>)"
-            )
+        master_id = None
+        if check_vinyl:
+            vinyl, master_id = self.is_vinyl(release_id)
+            if not vinyl:
+                raise RuntimeError(
+                    f"Release {release_id} isn't vinyl (this collection is vinyl only); "
+                    "pick a vinyl pressing or its master (m<id>)"
+                )
         res = self.call("POST", f"/users/{self.username}/collection/folders/{folder}/releases/{release_id}")
-        return (res or {}).get("instance_id"), master_id
+        instance_id = (res or {}).get("instance_id")
+        if not instance_id:
+            raise RuntimeError(f"Could not add release {release_id} to folder {folder} (not found or no instance id)")
+        return instance_id, master_id
 
-    def add(self, release_id, folder):
-        return self._add_with_master(release_id, folder)[0]
+    def add(self, release_id, folder, check_vinyl=True):
+        return self._add_with_master(release_id, folder, check_vinyl=check_vinyl)[0]
 
     def remove(self, release_id, folder, instance_id):
         release_id, instance_id = _id(release_id, "release_id"), _id(instance_id, "instance_id")
         folder = _id(folder, "folder", minimum=0)
-        self.call("DELETE", f"/users/{self.username}/collection/folders/{folder}"
-                            f"/releases/{release_id}/instances/{instance_id}")
+        res = self.call("DELETE", f"/users/{self.username}/collection/folders/{folder}"
+                                  f"/releases/{release_id}/instances/{instance_id}")
+        if res is None:
+            raise RuntimeError(f"Copy {instance_id} of release {release_id} wasn't found in folder {folder}")
 
 
 # ---------------------------------------------------------------- matching
@@ -235,6 +262,10 @@ def split_line(line):
     return (parts[0], parts[1]) if len(parts) == 2 else (None, line.strip())
 
 
+def _strip_dash(line):
+    return re.sub(r"\s+[-–—]\s+", " ", line)
+
+
 def similarity(query, result_title):
     return difflib.SequenceMatcher(None, norm(query), norm(result_title)).ratio()
 
@@ -244,32 +275,47 @@ def _cand(ref, title, year, score, sort, master_id, release_id, thumb):
             "master_id": master_id, "release_id": release_id, "thumb": thumb or ""}
 
 
+def _release_detail(r):
+    parts = [", ".join(r.get("label", [])[:1]), r.get("catno", ""), ", ".join(r.get("format", [])[:3])]
+    return " / ".join(x for x in parts if x)
+
+
+def _release_cand(line, r, rank, *, with_detail=False, with_have=False):
+    """Build a candidate from a Discogs release hit, or None if non-vinyl without a master."""
+    master = r.get("master_id") or None
+    fmt = r.get("format")
+    if not master and fmt and "Vinyl" not in fmt:
+        return None
+    score = similarity(line, r.get("title", ""))
+    tiebreak = -0.01 * rank
+    if with_have:
+        tiebreak += min(r.get("community", {}).get("have", 0), 5000) / 1_000_000
+    title = r.get("title", "?")
+    if with_detail:
+        detail = _release_detail(r)
+        if detail:
+            title += f" [{detail}]"
+    ref = ("m" + str(master)) if master else "r" + str(r["id"])
+    return _cand(ref, title, r.get("year"), score, score + tiebreak,
+                 master, None if master else r["id"], r.get("thumb"))
+
+
 def find_hinted(dc, base, hints):
     """Search releases matching the hints (label, catalog number, '180 gram', year...),
     then resolve each hit to its master. Returns [] if nothing matches."""
     artist, title = split_line(base)
-    params = {"q": " ".join(hints)}
+    params = {"q": " ".join(hints), "format": "Vinyl"}
     if artist:
         params.update(artist=artist, release_title=title)
     else:
         params["q"] = base + " " + params["q"]
-    cands, seen = [], set()
+    cands = []
     for rank, r in enumerate(dc.search("release", **params)):
-        master = r.get("master_id") or None
-        key = master or r["id"]
-        if key in seen:
-            continue
-        seen.add(key)
-        score = similarity(base, r.get("title", ""))
-        detail = " / ".join(x for x in [", ".join(r.get("label", [])[:1]), r.get("catno", ""),
-                                        ", ".join(r.get("format", [])[:3])] if x)
-        cands.append(_cand(
-            ("m" + str(master)) if master else "r" + str(r["id"]),
-            r.get("title", "?") + (f" [{detail}]" if detail else ""),
-            r.get("year"), score, score - 0.01 * rank,
-            master, None if master else r["id"], r.get("thumb")))
+        c = _release_cand(base, r, rank, with_detail=True)
+        if c is not None:
+            cands.append(c)
     cands.sort(key=lambda c: c["sort"], reverse=True)
-    return cands[:N_CANDIDATES]
+    return _dedupe(cands)[:N_CANDIDATES]
 
 
 def _dedupe(cands):
@@ -309,7 +355,7 @@ def spell_fix(line):
     """Typo correction: Discogs search is exact-ish, so ask iTunes' typo-tolerant search for the
     closest album and return it as 'Artist - Title'. None if unavailable or no hit."""
     url = "https://itunes.apple.com/search?" + urllib.parse.urlencode(
-        {"term": line.replace(" - ", " "), "entity": "album", "limit": 1})
+        {"term": _strip_dash(line), "entity": "album", "limit": 1})
     try:
         with urllib.request.urlopen(url, timeout=8) as resp:
             hit = json.loads(resp.read())["results"][0]
@@ -319,43 +365,49 @@ def spell_fix(line):
         return None
 
 
-def _first_hit(dc, line):
-    """Try master then release searches; return (kind, results) of the first non-empty one."""
-    artist, title = split_line(line)
-    attempts = []
-    for kind in ("master", "release"):
-        if artist:
-            attempts.append((kind, {"artist": artist, "release_title": title}))
-        attempts.append((kind, {"q": line.replace(" - ", " ")}))
+def _score_results(kind, line, results):
+    cands = []
+    for rank, r in enumerate(results):
+        if kind == "master":
+            score = similarity(line, r.get("title", ""))
+            c = _cand("m" + str(r["id"]), r.get("title", "?"), r.get("year"),
+                      score, score - 0.01 * rank, r["id"], None, r.get("thumb"))
+        else:
+            c = _release_cand(line, r, rank, with_have=True)
+        if c is not None:
+            cands.append(c)
+    cands.sort(key=lambda c: c["sort"], reverse=True)
+    return _dedupe(cands)[:N_CANDIDATES]
 
+
+def _first_hit(dc, line):
+    """Try structured artist+title searches then free-text ones; stop on a strong match."""
+    artist, title = split_line(line)
+    q = _strip_dash(line)
+    attempts = []
+    if artist:
+        attempts.append(("master", {"artist": artist, "release_title": title}))
+        attempts.append(("release", {"artist": artist, "release_title": title, "format": "Vinyl"}))
+    attempts.append(("master", {"q": q}))
+    attempts.append(("release", {"q": q, "format": "Vinyl"}))
+
+    best = []
     for kind, params in attempts:
         results = dc.search(kind, **params)
-        if results:
-            break
-    return kind, results
+        if not results:
+            continue
+        cands = _score_results(kind, line, results)
+        if not cands:
+            continue
+        if cands[0]["score"] >= FIX_BELOW:
+            return cands
+        if not best or cands[0]["score"] > best[0]["score"]:
+            best = cands
+    return best
 
 
 def _search(dc, line):
-    kind, results = _first_hit(dc, line)
-    if not results:
-        return []
-
-    cands = []
-    for rank, r in enumerate(results):
-        is_master = kind == "master"
-        score = similarity(line, r.get("title", ""))
-        # Small tiebreaks: Discogs' own relevance order, and (for releases) popularity
-        tiebreak = -0.01 * rank
-        if not is_master:
-            tiebreak += min(r.get("community", {}).get("have", 0), 5000) / 1_000_000
-        cands.append(_cand(
-            ("m" if is_master else "r") + str(r["id"]),
-            r.get("title", "?"), r.get("year"), score, score + tiebreak,
-            r["id"] if is_master else (r.get("master_id") or None),
-            None if is_master else r["id"], r.get("thumb")))
-    cands.sort(key=lambda c: c["sort"], reverse=True)
-    # De-dupe releases that share a master (keeps the best-ranked one)
-    return _dedupe(cands)[:N_CANDIDATES]
+    return _first_hit(dc, line)
 
 
 def is_confident(cands):
@@ -382,7 +434,7 @@ def owned(c, coll):
 
 
 def resolve(dc, ref):
-    """'m123' / 'r456' / a Discogs URL / a bare number (treated as a release) -> release id."""
+    """'m123' / 'r456' / a Discogs URL -> release id."""
     ref = ref.strip()
     m = re.search(r"/(master|release)/(\d+)", ref)
     if m:
@@ -391,8 +443,6 @@ def resolve(dc, ref):
         return dc.main_release(int(ref[1:]))
     if ref.lower().startswith("r") and ref[1:].isdigit():
         return int(ref[1:])
-    if ref.isdigit():
-        return int(ref)
     raise ValueError(f"Don't understand pick '{ref}'")
 
 
@@ -476,7 +526,39 @@ def _quick_pick(dc, choice, cands, coll):
             return None
         rid = chosen["release_id"] or dc.main_release(chosen["master_id"])
         return rid, chosen["master_id"], label(chosen)
-    return resolve(dc, choice), None, choice
+    rid, master_id = resolve(dc, choice), _master_ref(choice)
+    if (_in_collection(coll, rid, master_id)
+            and input("  Already owned. Add a second copy? [y/N] ").strip().lower() != "y"):
+        print("  skipped\n")
+        return None
+    return rid, master_id, choice
+
+
+def _need_vinyl_check(choice, cands):
+    if choice in ("", "1", "2", "3", "4"):
+        return bool(cands[int(choice or 1) - 1]["release_id"])
+    return _master_ref(choice) is None
+
+
+def _pick_and_add(dc, log, coll, folder, line, cands):
+    """Prompt for a pick and add it; return False on Ctrl-D to quit, True otherwise."""
+    try:
+        choice = input("  pick [1]: ").strip().lower()
+        picked = _quick_pick(dc, choice, cands, coll)
+        if picked is None:
+            return True
+        rid, master_id, shown = picked
+        inst = dc.add(rid, folder, check_vinyl=_need_vinyl_check(choice, cands))
+        log.write(rid, inst, line)
+        coll[0].add(rid)
+        if master_id:
+            coll[1].add(master_id)
+        print(f"  added: {shown}\n")
+    except EOFError:
+        return False
+    except (RuntimeError, ValueError) as e:
+        print(f"  error: {e}\n")
+    return True
 
 
 def cmd_quick(args):
@@ -494,27 +576,19 @@ def cmd_quick(args):
                 break
             if not line:
                 break
-            cands = find(dc, line)
+            try:
+                cands = find(dc, line)
+            except (RuntimeError, ValueError) as e:
+                print(f"  error: {e}\n")
+                continue
             if not cands:
                 print("  no match. Try different spelling, or paste a Discogs URL as the line.\n")
                 continue
             for i, c in enumerate(cands, 1):
                 flag = "  [ALREADY OWNED]" if owned(c, coll) else ""
                 print(f"  {i}. {label(c)}{flag}")
-            choice = input("  pick [1]: ").strip().lower()
-            try:
-                picked = _quick_pick(dc, choice, cands, coll)
-                if picked is None:
-                    continue
-                rid, master_id, shown = picked
-                inst = dc.add(rid, args.folder)
-                log.write(rid, inst, line)
-                coll[0].add(rid)
-                if master_id:
-                    coll[1].add(master_id)
-                print(f"  added: {shown}\n")
-            except (RuntimeError, ValueError) as e:
-                print(f"  error: {e}\n")
+            if not _pick_and_add(dc, log, coll, args.folder, line, cands):
+                break
 
 
 PAGE = """<!doctype html><html><head><meta charset=utf-8>
@@ -541,16 +615,28 @@ const H={'X-Crate-Key':new URLSearchParams(location.hash.slice(1)).get('k')||''}
 const cov=document.getElementById('cov');
 try{cov.checked=localStorage.covers==='1'}catch(e){}
 cov.onchange=()=>{try{localStorage.covers=cov.checked?'1':'0'}catch(e){}};
+async function api(url,opts,mayHaveActed){
+  let r;
+  try{r=await fetch(url,{headers:H,...opts})}
+  catch(e){return{error:mayHaveActed?'Connection lost; the record may have been added. Search again to check.':'Connection lost. Check that serve is still running and try again.'}}
+  if(r.status===403)return{error:'This page is from an earlier run. Open the new link from the computer.'};
+  let j;
+  try{j=await r.json()}
+  catch(e){return r.ok?{error:'Invalid server response'}:{error:'Request failed ('+r.status+')'}}
+  if(!r.ok)return{error:(j&&j.error)||('Request failed ('+r.status+')')};
+  if(!j||typeof j!=='object')return{error:'Invalid server response'};
+  return j;
+}
 function note(t,id){const d=document.createElement('div'),s=document.createElement('span');s.textContent=t;d.appendChild(s);
   if(id){const u=document.createElement('button');u.textContent='Undo';
-    u.onclick=async()=>{u.disabled=true;const r=await fetch('/api/undo',{method:'POST',headers:H,body:JSON.stringify({id})});
-      const j=await r.json();if(j.error){u.disabled=false;s.textContent='ERROR: '+j.error}
+    u.onclick=async()=>{u.disabled=true;const j=await api('/api/undo',{method:'POST',body:JSON.stringify({id})});
+      if(j.error){u.disabled=false;s.textContent='ERROR: '+j.error}
       else{s.textContent='Removed: '+t.replace('Added: ','');u.remove()}}
     d.appendChild(u)}
   log.prepend(d)}
 document.getElementById('f').onsubmit=async e=>{
   e.preventDefault();line=q.value.trim();if(!line)return;c.textContent='Searching...';
-  const r=await fetch('/api/find?q='+encodeURIComponent(line)+(cov.checked?'&thumbs=1':''),{headers:H});const j=await r.json();
+  const j=await api('/api/find?q='+encodeURIComponent(line)+(cov.checked?'&thumbs=1':''));
   c.textContent='';
   if(j.error){c.textContent=j.error;return}
   if(!j.length)c.textContent='No match. Try different spelling or paste a Discogs URL.';
@@ -564,8 +650,8 @@ document.getElementById('f').onsubmit=async e=>{
 };
 async function add(ref,shown){
   c.textContent='Adding...';
-  const r=await fetch('/api/add',{method:'POST',headers:H,body:JSON.stringify({line,ref})});
-  const j=await r.json();note(j.error?('ERROR: '+j.error):('Added: '+shown),j.error?null:j.id);
+  const j=await api('/api/add',{method:'POST',body:JSON.stringify({line,ref})},true);
+  note(j.error?('ERROR: '+j.error):('Added: '+shown),j.error?null:j.id);
   c.textContent='';q.value='';q.focus();
 }
 </script></body></html>"""
@@ -606,6 +692,15 @@ class _Handler(BaseHTTPRequestHandler):
         return host_ok(self.headers.get("Host"), self.st.ip, self.st.port) and hmac.compare_digest(
             self.headers.get("X-Crate-Key", ""), self.st.key)
 
+    def _fail(self, path, err):
+        """Answer the page and leave one line in the terminal, whatever the call raised."""
+        if path == "/api/add" and isinstance(err, TimeoutError):
+            msg = "Discogs timed out; the record may have been added. Search again to check."
+        else:
+            msg = " ".join(str(err).split()) or type(err).__name__
+        print(f"serve {path}: {msg}")
+        self._send(200, json.dumps({"error": msg}))
+
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         if u.path == "/":
@@ -623,8 +718,8 @@ class _Handler(BaseHTTPRequestHandler):
                     cands = find(self.st.dc, line)
                 out = [{"ref": c["ref"], "label": label(c), "owned": bool(owned(c, self.st.coll)),
                         "thumb": c["thumb"] if thumbs else ""} for c in cands]
-            except RuntimeError as e:
-                out = {"error": str(e)}
+            except (Exception, SystemExit) as e:  # SystemExit: rejected token
+                return self._fail(u.path, e)
             return self._send(200, json.dumps(out))
         self._send(404, "{}")
 
@@ -640,14 +735,19 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n))
             if self.path == "/api/undo":
                 with self.st.lock:
-                    rid, master = self.st.added.pop(body["id"])
+                    entry = self.st.added.get(body["id"])
+                    if entry is None:
+                        raise ValueError("That record isn't in this run's list.")
+                    rid, master = entry
                     self.st.dc.remove(rid, self.st.folder, body["id"])
+                    del self.st.added[body["id"]]
                     _dec_count(self.st.coll[0], rid)
                     _dec_count(self.st.coll[1], master)
                 return self._send(200, json.dumps({"ok": True}))
             with self.st.lock:
                 rid = resolve(self.st.dc, body["ref"])
-                inst, master_from_release = self.st.dc._add_with_master(rid, self.st.folder)
+                inst, master_from_release = self.st.dc._add_with_master(
+                    rid, self.st.folder, check_vinyl=_master_ref(body["ref"]) is None)
                 self.st.log.write(rid, inst, body.get("line", ""))
                 master = master_from_release or _master_ref(body["ref"])
                 self.st.coll[0][rid] = self.st.coll[0].get(rid, 0) + 1
@@ -655,8 +755,8 @@ class _Handler(BaseHTTPRequestHandler):
                     self.st.coll[1][master] = self.st.coll[1].get(master, 0) + 1
                 self.st.added[inst] = (rid, master)
             self._send(200, json.dumps({"ok": True, "id": inst}))
-        except (RuntimeError, ValueError, KeyError, TypeError) as e:
-            self._send(200, json.dumps({"error": str(e)}))
+        except (Exception, SystemExit) as e:
+            self._fail(self.path, e)
 
     def log_message(self, *a):
         pass
@@ -671,6 +771,22 @@ def _master_ref(ref):
     if ref.lower().startswith("m") and ref[1:].isdigit():
         return int(ref[1:])
     return None
+
+
+def _release_ref(ref):
+    """Release id from 'r<id>' or a Discogs /release/<id> URL, else None."""
+    ref = ref.strip()
+    m = re.search(r"/release/(\d+)", ref)
+    if m:
+        return int(m.group(1))
+    if ref.lower().startswith("r") and ref[1:].isdigit():
+        return int(ref[1:])
+    return None
+
+
+def _in_collection(coll, release_id, master_id):
+    """True if either id is already in the collection index; None ids never match."""
+    return release_id in coll[0] or master_id in coll[1]
 
 
 def _dec_count(counts, key):
@@ -715,17 +831,19 @@ def cmd_serve(args):
 
 
 def _match_status(cands, coll, picked_masters, err):
-    """Decide one line's (status, pick); adds a confident pick's master to picked_masters."""
+    """Decide one line's (status, pick); records a confident pick in picked_masters
+    (its master id, or ("r", release_id) when it has no master)."""
     if not cands:
         return "NOT FOUND" + (f" ({err[:60]})" if err else ""), ""
     top = cands[0]
-    if owned(top, coll) or (top["master_id"] and top["master_id"] in picked_masters):
+    key = top["master_id"] or ("r", top["release_id"])
+    is_owned = owned(top, coll) or key in picked_masters
+    if not is_confident(cands):
+        return ("CHECK (#1 already owned)" if is_owned else "CHECK"), ""
+    if is_owned:
         return "OWNED", ""
-    if is_confident(cands):
-        if top["master_id"]:
-            picked_masters.add(top["master_id"])
-        return "ok", "1"
-    return "CHECK", ""
+    picked_masters.add(key)
+    return "ok", "1"
 
 
 def cmd_match(args):
@@ -735,7 +853,10 @@ def cmd_match(args):
     lines = [l for l in lines if l and not l.startswith("#")]
     print(f"Discogs user: {dc.username}. Loading collection for duplicate checks...")
     coll = dc.collection_index()
-    out = src.with_suffix(".review.csv")
+    out, n = src.with_suffix(".review.csv"), 1
+    while out.exists():
+        n += 1
+        out = src.with_name(f"{src.stem}-{n}.review.csv")
     counts = {"ok": 0, "CHECK": 0, "NOT FOUND": 0, "OWNED": 0}
     picked_masters = set()
     with open(out, "w", newline="", encoding="utf-8") as f:
@@ -759,8 +880,9 @@ def cmd_match(args):
     print(f"then run:  python3 crate.py add {out.name}")
 
 
-def _plan_from_rows(rows):
-    """Review-CSV rows with a pick -> [(input, ref, shown)]; prints a skip for empty candidates."""
+def _plan_from_rows(rows, coll):
+    """Review-CSV rows with a pick -> [(input, ref, shown, second_ok)]; prints a skip for empty
+    candidates and for owned records, unless the row's status is OWNED (picked on purpose)."""
     plan = []
     for r in rows:
         p = r["pick"].strip()
@@ -769,10 +891,32 @@ def _plan_from_rows(rows):
             if not cell:
                 print(f"  skip (no candidate {p}): {r['input']}")
                 continue
-            plan.append((r["input"], cell.split(" · ")[0], cell))
+            ref, shown = cell.split(" · ")[0], cell
         else:
-            plan.append((r["input"], p, p))
+            ref = shown = p
+        second_ok = (r.get("status") or "").strip().upper() == "OWNED"
+        if _in_collection(coll, _release_ref(ref), _master_ref(ref)):
+            if not second_ok:
+                print(f"  already owned, skipped: {r['input']}")
+                continue
+            shown += "  (second copy)"
+        plan.append((r["input"], ref, shown, second_ok))
     return plan
+
+
+def _add_row(dc, log, coll, folder, inp, ref, second_ok):
+    """Add one planned row and record it in coll; False if it turned out to be owned already."""
+    rid, ref_master = resolve(dc, ref), _master_ref(ref)
+    # Checked again here: an earlier row, or an m<id>'s resolved release, may match.
+    if not second_ok and _in_collection(coll, rid, ref_master):
+        print(f"  already owned, skipped: {inp}")
+        return False
+    inst, master_id = dc._add_with_master(rid, folder, check_vinyl=ref_master is None)
+    log.write(rid, inst, inp)
+    coll[0].add(rid)
+    coll[1].update(m for m in (master_id, ref_master) if m)
+    print(f"  added  {inp}")
+    return True
 
 
 def cmd_add(args):
@@ -781,20 +925,20 @@ def cmd_add(args):
         rows = [r for r in csv.DictReader(f) if (r.get("pick") or "").strip()]
     if not rows:
         sys.exit("Nothing has a pick - nothing to add.")
-    plan = _plan_from_rows(rows)
-    for inp, _, shown in plan:
+    coll = dc.collection_index()
+    plan = _plan_from_rows(rows, coll)
+    if not plan:
+        print("Nothing left to add.")
+        return
+    for inp, _, shown, _ in plan:
         print(f"  {inp:40.40}  ->  {shown}")
     if not args.yes and input(f"\nAdd these {len(plan)} to folder {args.folder}? [y/N] ").strip().lower() != "y":
         sys.exit("Cancelled.")
     ok = 0
     with AddLog(args.folder) as log:
-        for inp, ref, _ in plan:
+        for inp, ref, _, second_ok in plan:
             try:
-                rid = resolve(dc, ref)
-                inst = dc.add(rid, args.folder)
-                log.write(rid, inst, inp)
-                ok += 1
-                print(f"  added  {inp}")
+                ok += _add_row(dc, log, coll, args.folder, inp, ref, second_ok)
             except (RuntimeError, ValueError) as e:
                 print(f"  FAILED {inp}: {e}")
     print(f"{ok}/{len(plan)} added.")
@@ -858,7 +1002,7 @@ def cmd_dupes(_args):
             for it in g:
                 w.writerow(_dupe_row(it, g))
             first = g[0]["basic_information"]
-            kind = "same release x%d" % len(g) if len(rids) == 1 else "%d different pressings" % len(g)
+            kind = "same release x%d" % len(g) if len(rids) == 1 else f"{len(g)} copies, {len(rids)} pressings"
             print(f"  {', '.join(a['name'] for a in first['artists'])} - {first['title']}  ({kind})")
     print(f"\n{len(items)} items, {len(dupes)} duplicated albums. Details: {out}")
 
@@ -887,6 +1031,8 @@ def main():
         args.fn(args)
     except KeyboardInterrupt:
         print("\nStopped.")
+    except (RuntimeError, OSError) as e:
+        sys.exit(f"Error: {e}")
 
 
 if __name__ == "__main__":

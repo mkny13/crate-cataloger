@@ -4,17 +4,17 @@
   },
   "hooks": {
     "SessionStart": [
-      {"hooks": [{"type": "command", "command": "python3 .claude/hooks/session_start.py"}]}
+      {"hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/session_start.py\""}]}
     ],
     "PreToolUse": [
-      {"matcher": "Edit|Write|Bash", "hooks": [{"type": "command", "command": "python3 .claude/hooks/pre_tool_use.py"}]},
-      {"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": "python3 .claude/hooks/block_generated_csvs.py"}]}
+      {"matcher": "Edit|Write|Bash", "hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/pre_tool_use.py\""}]},
+      {"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/block_generated_csvs.py\""}]}
     ],
     "PostToolUse": [
-      {"hooks": [{"type": "command", "command": "python3 .claude/hooks/heartbeat.py"}]}
+      {"hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/heartbeat.py\""}]}
     ],
     "UserPromptSubmit": [
-      {"hooks": [{"type": "command", "command": "python3 .claude/hooks/heartbeat.py"}]}
+      {"hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/heartbeat.py\""}]}
     ]
   }
 }

@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -157,6 +158,42 @@ class TestSettingsConfig(unittest.TestCase):
         self.assertIn("Write", matcher.split("|"))
         self.assertIn("MultiEdit", matcher.split("|"))
         self.assertIn("NotebookEdit", matcher.split("|"))
+
+    def test_every_hook_command_runs_from_a_subdirectory(self):
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        commands = [
+            (event, hook["command"])
+            for event, entries in data["hooks"].items()
+            for entry in entries
+            for hook in entry["hooks"]
+        ]
+        self.assertEqual(
+            {event for event, _ in commands},
+            {"SessionStart", "PreToolUse", "PostToolUse", "UserPromptSubmit"},
+        )
+
+        with tempfile.TemporaryDirectory() as bin_dir:
+            stub = Path(bin_dir) / "mahler"
+            stub.write_text(f"#!{sys.executable}\nprint('{{}}')\n")
+            stub.chmod(0o755)
+            env = os.environ.copy()
+            env.pop("MAHLER_RUN_ID", None)
+            env["CLAUDE_PROJECT_DIR"] = str(REPO_ROOT)
+            env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+            payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "echo ok"}})
+
+            for event, command in commands:
+                with self.subTest(event=event, command=command):
+                    res = subprocess.run(
+                        ["sh", "-c", command],
+                        cwd=REPO_ROOT / "tests",
+                        env=env,
+                        input=payload,
+                        text=True,
+                        capture_output=True,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
 
 
 if __name__ == "__main__":

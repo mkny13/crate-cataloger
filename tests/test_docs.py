@@ -114,6 +114,10 @@ class TestDocsDrift(unittest.TestCase):
         self.assertIn("All 26 stale refs replaced", drift)
         self.assertNotIn("All 23 stale refs replaced", drift)
 
+    def test_readme_serve_log_written_from_first_add(self):
+        self.assertRegex(README_MD, r"serve`?\s+log.*written from the first add")
+        self.assertNotIn("written when you stop it with Ctrl-C", README_MD)
+
 
 if __name__ == "__main__":
     unittest.main()

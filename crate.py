@@ -506,7 +506,12 @@ def _quick_pick(dc, choice, cands, coll):
             return None
         rid = chosen["release_id"] or dc.main_release(chosen["master_id"])
         return rid, chosen["master_id"], label(chosen)
-    return resolve(dc, choice), None, choice
+    rid, master_id = resolve(dc, choice), _master_ref(choice)
+    if (_in_collection(coll, rid, master_id)
+            and input("  Already owned. Add a second copy? [y/N] ").strip().lower() != "y"):
+        print("  skipped\n")
+        return None
+    return rid, master_id, choice
 
 
 def _need_vinyl_check(choice, cands):
@@ -735,6 +740,22 @@ def _master_ref(ref):
     return None
 
 
+def _release_ref(ref):
+    """Release id from 'r<id>' or a Discogs /release/<id> URL, else None."""
+    ref = ref.strip()
+    m = re.search(r"/release/(\d+)", ref)
+    if m:
+        return int(m.group(1))
+    if ref.lower().startswith("r") and ref[1:].isdigit():
+        return int(ref[1:])
+    return None
+
+
+def _in_collection(coll, release_id, master_id):
+    """True if either id is already in the collection index; None ids never match."""
+    return release_id in coll[0] or master_id in coll[1]
+
+
 def _dec_count(counts, key):
     """Decrement a count dict entry by 1, deleting the key when it reaches 0."""
     if not key:
@@ -777,17 +798,18 @@ def cmd_serve(args):
 
 
 def _match_status(cands, coll, picked_masters, err):
-    """Decide one line's (status, pick); adds a confident pick's master to picked_masters."""
+    """Decide one line's (status, pick); records a confident pick in picked_masters
+    (its master id, or ("r", release_id) when it has no master)."""
     if not cands:
         return "NOT FOUND" + (f" ({err[:60]})" if err else ""), ""
     top = cands[0]
-    is_owned = owned(top, coll) or (top["master_id"] and top["master_id"] in picked_masters)
+    key = top["master_id"] or ("r", top["release_id"])
+    is_owned = owned(top, coll) or key in picked_masters
     if not is_confident(cands):
         return ("CHECK (#1 already owned)" if is_owned else "CHECK"), ""
     if is_owned:
         return "OWNED", ""
-    if top["master_id"]:
-        picked_masters.add(top["master_id"])
+    picked_masters.add(key)
     return "ok", "1"
 
 
@@ -825,8 +847,9 @@ def cmd_match(args):
     print(f"then run:  python3 crate.py add {out.name}")
 
 
-def _plan_from_rows(rows):
-    """Review-CSV rows with a pick -> [(input, ref, shown)]; prints a skip for empty candidates."""
+def _plan_from_rows(rows, coll):
+    """Review-CSV rows with a pick -> [(input, ref, shown, second_ok)]; prints a skip for empty
+    candidates and for owned records, unless the row's status is OWNED (picked on purpose)."""
     plan = []
     for r in rows:
         p = r["pick"].strip()
@@ -835,10 +858,32 @@ def _plan_from_rows(rows):
             if not cell:
                 print(f"  skip (no candidate {p}): {r['input']}")
                 continue
-            plan.append((r["input"], cell.split(" · ")[0], cell))
+            ref, shown = cell.split(" · ")[0], cell
         else:
-            plan.append((r["input"], p, p))
+            ref = shown = p
+        second_ok = (r.get("status") or "").strip().upper() == "OWNED"
+        if _in_collection(coll, _release_ref(ref), _master_ref(ref)):
+            if not second_ok:
+                print(f"  already owned, skipped: {r['input']}")
+                continue
+            shown += "  (second copy)"
+        plan.append((r["input"], ref, shown, second_ok))
     return plan
+
+
+def _add_row(dc, log, coll, folder, inp, ref, second_ok):
+    """Add one planned row and record it in coll; False if it turned out to be owned already."""
+    rid, ref_master = resolve(dc, ref), _master_ref(ref)
+    # Checked again here: an earlier row, or an m<id>'s resolved release, may match.
+    if not second_ok and _in_collection(coll, rid, ref_master):
+        print(f"  already owned, skipped: {inp}")
+        return False
+    inst, master_id = dc._add_with_master(rid, folder, check_vinyl=ref_master is None)
+    log.write(rid, inst, inp)
+    coll[0].add(rid)
+    coll[1].update(m for m in (master_id, ref_master) if m)
+    print(f"  added  {inp}")
+    return True
 
 
 def cmd_add(args):
@@ -847,20 +892,20 @@ def cmd_add(args):
         rows = [r for r in csv.DictReader(f) if (r.get("pick") or "").strip()]
     if not rows:
         sys.exit("Nothing has a pick - nothing to add.")
-    plan = _plan_from_rows(rows)
-    for inp, _, shown in plan:
+    coll = dc.collection_index()
+    plan = _plan_from_rows(rows, coll)
+    if not plan:
+        print("Nothing left to add.")
+        return
+    for inp, _, shown, _ in plan:
         print(f"  {inp:40.40}  ->  {shown}")
     if not args.yes and input(f"\nAdd these {len(plan)} to folder {args.folder}? [y/N] ").strip().lower() != "y":
         sys.exit("Cancelled.")
     ok = 0
     with AddLog(args.folder) as log:
-        for inp, ref, _ in plan:
+        for inp, ref, _, second_ok in plan:
             try:
-                rid = resolve(dc, ref)
-                inst = dc.add(rid, args.folder, check_vinyl=_master_ref(ref) is None)
-                log.write(rid, inst, inp)
-                ok += 1
-                print(f"  added  {inp}")
+                ok += _add_row(dc, log, coll, args.folder, inp, ref, second_ok)
             except (RuntimeError, ValueError) as e:
                 print(f"  FAILED {inp}: {e}")
     print(f"{ok}/{len(plan)} added.")

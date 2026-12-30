@@ -39,13 +39,23 @@ class NoRedirect(unittest.TestCase):
 
 class Resolve(unittest.TestCase):
     def test_valid(self):
-        for ref in ("r123", "123", "https://www.discogs.com/release/123-x"):
-            self.assertEqual(crate.resolve(None, ref), 123, ref)
+        dc = mock.MagicMock()
+        dc.main_release.return_value = 99
+        for ref in ("r123", "https://www.discogs.com/release/123-x"):
+            self.assertEqual(crate.resolve(dc, ref), 123, ref)
+        self.assertEqual(crate.resolve(dc, "r12"), 12)
+        self.assertEqual(crate.resolve(dc, "m12"), 99)
+        self.assertEqual(crate.resolve(dc, "https://www.discogs.com/master/12-x"), 99)
+        self.assertEqual(dc.main_release.call_args_list, [mock.call(12), mock.call(12)])
+        dc.call.assert_not_called()
 
     def test_invalid(self):
-        for ref in ("r12/../3", "abc"):
+        dc = mock.MagicMock()
+        for ref in ("r12/../3", "abc", "123", "12"):
             with self.assertRaises(ValueError):
-                crate.resolve(None, ref)
+                crate.resolve(dc, ref)
+        dc.main_release.assert_not_called()
+        dc.call.assert_not_called()
 
 
 class IdValidation(unittest.TestCase):

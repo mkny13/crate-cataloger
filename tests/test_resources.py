@@ -120,7 +120,7 @@ class CmdServeResourceTests(unittest.TestCase):
                     crate.cmd_serve(args)
                 csv_files = list(Path(".").glob("added-*.csv"))
                 self.assertEqual(len(csv_files), 1)
-                lines = csv_files[0].read_text(encoding="utf-8").splitlines()
+                lines = csv_files[0].read_text(encoding="utf-8-sig").splitlines()
                 self.assertEqual(
                     lines,
                     [
@@ -280,7 +280,7 @@ class AddLogResourceTests(unittest.TestCase):
                     log.close()
                     log.write(2, 902, "two")
                     log.close()
-                lines = log.path.read_text(encoding="utf-8").splitlines()
+                lines = log.path.read_text(encoding="utf-8-sig").splitlines()
                 self.assertEqual(
                     lines,
                     [

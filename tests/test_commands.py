@@ -211,5 +211,66 @@ class CmdMatchTests(unittest.TestCase):
                 self.assertIn(f"Wrote {third_out}", buf3.getvalue())
 
 
+class MatchStatusTests(unittest.TestCase):
+    def test_ambiguous_with_top_owned_returns_check(self):
+        cands = [
+            {**cand("m1", "Weezer - Weezer", master_id=1), "score": 0.90},
+            {**cand("m2", "Weezer - Weezer", master_id=2), "score": 0.90},
+            {**cand("m3", "Weezer - Weezer", master_id=3), "score": 0.90},
+        ]
+        picked = set()
+        status, pick = crate._match_status(cands, (set(), {1}), picked, "")
+        self.assertEqual((status, pick), ("CHECK (#1 already owned)", ""))
+        self.assertEqual(picked, set())
+
+    def test_weak_match_with_top_owned_returns_check(self):
+        cands = [{**cand("m1", "Miles Davis - Kind Of Blue", master_id=10), "score": 0.70}]
+        picked = set()
+        status, pick = crate._match_status(cands, (set(), {10}), picked, "")
+        self.assertEqual((status, pick), ("CHECK (#1 already owned)", ""))
+        self.assertEqual(picked, set())
+
+    def test_unconfident_unowned_returns_check(self):
+        cands = [{**cand("m1", "Miles Davis - Kind Of Blue", master_id=10), "score": 0.70}]
+        picked = set()
+        status, pick = crate._match_status(cands, (set(), set()), picked, "")
+        self.assertEqual((status, pick), ("CHECK", ""))
+        self.assertEqual(picked, set())
+
+    def test_confident_owned_via_coll_returns_owned(self):
+        cands = [
+            {**cand("m1", "Weezer - Pinkerton", release_id=101, master_id=2), "score": 0.95},
+            {**cand("m2", "Weezer - Weezer", master_id=1), "score": 0.50},
+        ]
+        self.assertEqual(
+            crate._match_status(cands, (set(), {2}), set(), ""),
+            ("OWNED", ""),
+        )
+        self.assertEqual(
+            crate._match_status(cands, ({101}, set()), set(), ""),
+            ("OWNED", ""),
+        )
+
+    def test_confident_owned_via_picked_masters_returns_owned(self):
+        cands = [{**cand("m2", "Weezer - Pinkerton", master_id=2), "score": 0.95}]
+        picked = {2}
+        status, pick = crate._match_status(cands, (set(), set()), picked, "")
+        self.assertEqual((status, pick), ("OWNED", ""))
+
+    def test_confident_unowned_returns_ok_and_records_master(self):
+        cands = [{**cand("m2", "Weezer - Pinkerton", master_id=2), "score": 0.95}]
+        picked = set()
+        status, pick = crate._match_status(cands, (set(), set()), picked, "")
+        self.assertEqual((status, pick), ("ok", "1"))
+        self.assertEqual(picked, {2})
+
+    def test_empty_cands_returns_not_found(self):
+        self.assertEqual(crate._match_status([], (set(), set()), set(), ""), ("NOT FOUND", ""))
+        self.assertEqual(
+            crate._match_status([], (set(), set()), set(), "rate limit"),
+            ("NOT FOUND (rate limit)", ""),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

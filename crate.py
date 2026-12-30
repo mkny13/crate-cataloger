@@ -760,13 +760,14 @@ def _match_status(cands, coll, picked_masters, err):
     if not cands:
         return "NOT FOUND" + (f" ({err[:60]})" if err else ""), ""
     top = cands[0]
-    if owned(top, coll) or (top["master_id"] and top["master_id"] in picked_masters):
+    is_owned = owned(top, coll) or (top["master_id"] and top["master_id"] in picked_masters)
+    if not is_confident(cands):
+        return ("CHECK (#1 already owned)" if is_owned else "CHECK"), ""
+    if is_owned:
         return "OWNED", ""
-    if is_confident(cands):
-        if top["master_id"]:
-            picked_masters.add(top["master_id"])
-        return "ok", "1"
-    return "CHECK", ""
+    if top["master_id"]:
+        picked_masters.add(top["master_id"])
+    return "ok", "1"
 
 
 def cmd_match(args):

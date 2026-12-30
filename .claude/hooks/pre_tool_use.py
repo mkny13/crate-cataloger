@@ -11,57 +11,76 @@ SHELL_OPERATOR_CHARS = frozenset(";|&<>()\n\r")
 BLOCKED_SHELL_TOKENS = frozenset({";", "|", "||", "&", "<", ">", ">>", "<<", "(", ")", "\n", "\r"})
 
 _HEREDOC_START_RE = re.compile(
-    r'(?P<lead>^|[ \t=])(?P<quote>"?)\$\(\s*cat[ \t]+<<'
-    r"(?P<dash>-?)'(?P<delim>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\r?\n",
+    r'(?P<quote>"?)\$\(\s*cat[ \t]+<<'
+    r"(?P<dash>-?)'(?P<delim>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\n",
 )
 
 
-def _extract_commit_heredocs(command: str) -> tuple[str, set[str]]:
-    """Replace single-quoted heredoc substitutions with unique placeholder tokens."""
+def _find_heredoc_end(command: str, match: re.Match) -> int | None:
+    """Return the offset just past the substitution's closing `)`, or None."""
+    delim = match.group("delim")
+    end_re = re.compile(rf"[ \t]*\){match.group('quote')}(?=$|[ \t\n])")
+    idx = match.end()
+    while (nl := command.find("\n", idx)) != -1:
+        line = command[idx:nl]
+        if match.group("dash"):
+            line = line.lstrip("\t")
+        # Bash ends the body at the first delimiter line, so only that one counts.
+        if line == delim:
+            end_match = end_re.match(command, nl + 1)
+            return end_match.end() if end_match else None
+        idx = nl + 1
+    return None
+
+
+def _normalize_command(command: str) -> tuple[str, set[str]] | None:
+    """Vet Bash quoting and replace safe heredoc substitutions with placeholders.
+
+    Return None for anything Bash would parse differently from shlex, since
+    that could hide a command from the token checks.
+    """
+    if "\r" in command:
+        return None
+
     heredoc_tokens: set[str] = set()
     prefix = "__MAHLER_HEREDOC_"
     while prefix in command:
         prefix += "_"
 
     parts: list[str] = []
-    pos = 0
-    while pos < len(command):
-        match = _HEREDOC_START_RE.search(command, pos)
-        if match is None:
-            parts.append(command[pos:])
-            break
+    copied = 0
+    i = 0
+    quote = ""
+    while i < len(command):
+        char = command[i]
+        following = command[i + 1 : i + 2]
+        if quote == "'":
+            if char == "'":
+                quote = ""
+        elif char == "\\":
+            if following == "\n":  # Line continuation can rejoin a split `$(`.
+                return None
+            i += 1
+        elif not quote and (i == 0 or command[i - 1] in " \t=") and (match := _HEREDOC_START_RE.match(command, i)):
+            end = _find_heredoc_end(command, match)
+            if end is None:
+                return None
+            token = f"{prefix}{len(heredoc_tokens)}__"
+            heredoc_tokens.add(token)
+            parts.extend((command[copied:i], token))
+            copied = i = end
+            continue
+        elif char == "$" and following and following in ("({[" if quote else "({['"):
+            return None  # Substitutions and expansions that nest their own quoting.
+        elif char == '"':
+            quote = "" if quote else '"'
+        elif not quote and char == "'":
+            quote = "'"
+        elif not quote and char == "#":  # A comment to shlex, not always to Bash.
+            return None
+        i += 1
 
-        quote = match.group("quote")
-        dash = match.group("dash")
-        delim = match.group("delim")
-        end_re = re.compile(rf"[ \t]*\){re.escape(quote)}(?=$|[ \t\r\n])")
-
-        idx = match.end()
-        replaced = False
-        while idx <= len(command):
-            nl = command.find("\n", idx)
-            if nl == -1:
-                break
-            line = command[idx:nl]
-            if line.endswith("\r"):
-                line = line[:-1]
-            is_closing = (line.lstrip("\t") == delim) if dash else (line == delim)
-            if is_closing:
-                end_match = end_re.match(command, nl + 1)
-                if end_match is not None:
-                    token = f"{prefix}{len(heredoc_tokens)}__"
-                    heredoc_tokens.add(token)
-                    parts.append(command[pos : match.start("quote")])
-                    parts.append(token)
-                    pos = end_match.end()
-                    replaced = True
-                break
-            idx = nl + 1
-
-        if not replaced:
-            parts.append(command[pos : match.end()])
-            pos = match.end()
-
+    parts.append(command[copied:])
     return "".join(parts), heredoc_tokens
 
 
@@ -72,11 +91,15 @@ def _is_yield_allowed_command(tool_name: str, command: str) -> bool:
     if not command or not command.strip():
         return False
 
-    normalized_command, heredoc_tokens = _extract_commit_heredocs(command)
+    normalized = _normalize_command(command)
+    if normalized is None:
+        return False
+    normalized_command, heredoc_tokens = normalized
 
     try:
         lexer = shlex.shlex(normalized_command, posix=True, punctuation_chars=True)
         lexer.whitespace = " \t"
+        lexer.commenters = ""
         tokens = list(lexer)
     except ValueError:
         return False

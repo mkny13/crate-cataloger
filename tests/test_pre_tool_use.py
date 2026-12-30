@@ -156,6 +156,8 @@ class TestPreToolUseHook(unittest.TestCase):
             'cd /tmp/wt && git add -A && git commit -m "msg" && git push -u origin HEAD 2>&1',
             'git commit -m "(x) y"',
             'git commit -m ""',
+            'git commit -m "fix #12"',
+            "git commit -m 'literal ${x} #1'",
         )
         for cmd in allowed_commands:
             payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}})
@@ -186,6 +188,15 @@ class TestPreToolUseHook(unittest.TestCase):
             "git status ; ls",
             "git status | cat",
             "git status\nls",
+            # shlex/Bash parsing differences that would run a hidden command
+            "git status 2>&1#note; printf SIDE_EFFECT",
+            "git status x#y; printf SIDE_EFFECT",
+            "git status # \"\nprintf SIDE_EFFECT\n# \"",
+            "git status $'a\\'' ; printf SIDE_EFFECT #'",
+            'git commit -m "$\\\n(printf SIDE_EFFECT)"',
+            "git status \"${x#'\"'}\"; printf SIDE_EFFECT; : '\"'",
+            "git commit -m ' $(cat <<'EOF'\n'; printf SIDE_EFFECT; : '\nEOF\n) '",
+            "git commit -m \"$(cat <<'EOF'\r\nhi\nEOF\n)\" '\nEOF\r\n)\"; printf SIDE_EFFECT; : '",
         )
         for cmd in blocked_commands:
             payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}})

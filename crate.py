@@ -247,10 +247,15 @@ class Discogs:
 
 # ---------------------------------------------------------------- matching
 
-def norm(s):
+def _clean_base(s):
     s = "".join(ch for ch in unicodedata.normalize("NFKD", s) if not unicodedata.combining(ch))
     s = s.lower()
     s = re.sub(r"\(\d+\)", "", s)          # Discogs artist disambiguators: "Nirvana (2)"
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def norm(s):
+    s = _clean_base(s)
     s = s.replace("*", "").replace("&", " and ")
     s = re.sub("['\u2018\u2019]", "", s)    # "I'm" -> "im", not "i m" (a stray Roman numeral)
     s = re.sub(r"[\W_]+", " ", s)
@@ -272,6 +277,10 @@ _ROMAN_RE = re.compile(r"^(?:x{1,3}(?:ix|iv|v?i{0,3})|x{1,3}|ix|iv|vi{0,3}|i{1,3
 
 def similarity(query, result_title):
     a, b = norm(query), norm(result_title)
+    if not a and not b:
+        # Both sides stripped to empty (e.g. "The The" or symbol-only "÷"):
+        # compare the base-cleaned strings unless either is genuinely empty.
+        a, b = _clean_base(query), _clean_base(result_title)
     if not a or not b:
         return 0.0
     return difflib.SequenceMatcher(None, a, b).ratio()

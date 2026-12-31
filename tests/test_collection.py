@@ -583,6 +583,51 @@ class MatchConfidenceAndScripts(unittest.TestCase):
                     ("ok", "1"),
                 )
 
+    def test_norm_empty_fallback_similarity(self):
+        self.assertEqual(crate.similarity("The The", "The The"), 1.0)
+        self.assertEqual(crate.similarity("The The", "The The (2)"), 1.0)
+        self.assertEqual(crate.similarity("÷", "÷"), 1.0)
+        self.assertEqual(crate.similarity("The The", "The Doors"), 0.0)
+        self.assertEqual(crate.similarity("÷", "×"), 0.0)
+        self.assertEqual(crate.similarity("...", "???"), 0.0)
+        self.assertEqual(crate.similarity("", ""), 0.0)
+        self.assertEqual(crate.similarity("Artist - Title", ""), 0.0)
+        self.assertEqual(crate.similarity("", "Artist - Title"), 0.0)
+
+    def test_norm_empty_side_exact_matches_are_confident(self):
+        for typed, discogs_title in [
+            ("The The - Soul Mining", "The The - Soul Mining"),
+            ("The The - Soul Mining", "The The (2) - Soul Mining"),
+            ("Ed Sheeran - ÷", "Ed Sheeran - ÷"),
+        ]:
+            with self.subTest(typed=typed, discogs_title=discogs_title):
+                dc = mock.Mock()
+                dc.search.return_value = [{"id": 1, "title": discogs_title}]
+                cands = crate._search(dc, typed)
+                self.assertTrue(crate._split_confident(typed, discogs_title))
+                self.assertTrue(crate.is_confident(cands))
+                self.assertEqual(
+                    crate._match_status(cands, (set(), set()), set(), ""),
+                    ("ok", "1"),
+                )
+
+    def test_norm_empty_side_mismatches_are_not_confident(self):
+        for typed, discogs_title in [
+            ("The The - Soul Mining", "The Doors - Soul Mining"),
+            ("The The - Soul Mining", "The - Soul Mining"),
+            ("Ed Sheeran - ÷", "Ed Sheeran - ×"),
+        ]:
+            with self.subTest(typed=typed, discogs_title=discogs_title):
+                dc = mock.Mock()
+                dc.search.return_value = [{"id": 1, "title": discogs_title}]
+                cands = crate._search(dc, typed)
+                self.assertFalse(crate._split_confident(typed, discogs_title))
+                self.assertFalse(crate.is_confident(cands))
+                self.assertEqual(
+                    crate._match_status(cands, (set(), set()), set(), ""),
+                    ("CHECK", ""),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

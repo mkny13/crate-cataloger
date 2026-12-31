@@ -252,6 +252,7 @@ def norm(s):
     s = s.lower()
     s = re.sub(r"\(\d+\)", "", s)          # Discogs artist disambiguators: "Nirvana (2)"
     s = s.replace("*", "").replace("&", " and ")
+    s = re.sub("['\u2018\u2019]", "", s)    # "I'm" -> "im", not "i m" (a stray Roman numeral)
     s = re.sub(r"[\W_]+", " ", s)
     s = re.sub(r"\bthe\b", " ", s)
     return re.sub(r"\s+", " ", s).strip()

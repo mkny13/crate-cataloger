@@ -562,6 +562,27 @@ class MatchConfidenceAndScripts(unittest.TestCase):
         cands = crate.find_hinted(dc, "Artist - Album", ["XL123"])
         self.assertTrue(crate.is_confident(cands))
 
+    def test_norm_strips_apostrophes_without_splitting_words(self):
+        for apostrophe in ("'", "\u2019", "\u2018"):
+            with self.subTest(apostrophe=apostrophe):
+                self.assertEqual(crate.norm(f"I{apostrophe}m Your Man"), "im your man")
+                self.assertEqual(crate.norm(f"Don{apostrophe}t"), "dont")
+
+    def test_apostrophe_omitted_title_is_confident(self):
+        typed = "Leonard Cohen - Im Your Man"
+        for apostrophe in ("'", "\u2019", "\u2018"):
+            discogs_title = f"Leonard Cohen - I{apostrophe}m Your Man"
+            with self.subTest(discogs_title=discogs_title):
+                dc = mock.Mock()
+                dc.search.return_value = [{"id": 1, "title": discogs_title}]
+                cands = crate._search(dc, typed)
+                self.assertTrue(crate._split_confident(typed, discogs_title))
+                self.assertTrue(crate.is_confident(cands))
+                self.assertEqual(
+                    crate._match_status(cands, (set(), set()), set(), ""),
+                    ("ok", "1"),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

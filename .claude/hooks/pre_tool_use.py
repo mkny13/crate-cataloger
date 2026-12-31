@@ -84,6 +84,20 @@ def _normalize_command(command: str) -> tuple[str, set[str]] | None:
     return "".join(parts), heredoc_tokens
 
 
+def _has_blocked_push_option(args: list[str]) -> bool:
+    """Return True if git push args contain --receive-pack or --exec (or abbreviations)."""
+    for tok in args:
+        if tok == "--":
+            break
+        if tok.startswith("--"):
+            tok_name = tok.split("=", 1)[0]
+            if (tok_name.startswith("--e") and "--exec".startswith(tok_name)) or (
+                tok_name.startswith("--rece") and "--receive-pack".startswith(tok_name)
+            ):
+                return True
+    return False
+
+
 def _is_yield_allowed_command(tool_name: str, command: str) -> bool:
     """Return True only when the tool call is a Bash command of allowed git subcommands."""
     if tool_name and tool_name != "Bash":
@@ -145,6 +159,8 @@ def _is_yield_allowed_command(tool_name: str, command: str) -> bool:
             continue
         if len(seg) >= 2 and seg[0] == "git" and seg[1] in ALLOWED_YIELD_GIT_SUBCOMMANDS:
             if seg[1] != "commit" and any(tok in heredoc_tokens for tok in seg):
+                return False
+            if seg[1] == "push" and _has_blocked_push_option(seg[2:]):
                 return False
             git_segment_count += 1
             continue
